@@ -129,27 +129,30 @@ The server speaks standard **MCP (JSON-RPC 2.0)** over **`stdio`** and **`Stream
 | IDE / Client | Transport | SEP-2640 (`skills/list`) | Config File | Always-On Rule File |
 | :--- | :--- | :---: | :--- | :--- |
 | **VS Code (1.147+ / 1.149+)** | `stdio` / HTTP | **Native** | `~/.copilot/mcp-config.json` | `~/.copilot/copilot-instructions.md` |
-| **Claude / Claude Code** | `stdio` / HTTP | **Native** | `.mcp.json` / `~/.claude.json` | `CLAUDE.md` |
+| **Claude / Claude Code** | `stdio` / HTTP | **Native** | `~/.claude.json` (`brain connect`) | `~/.claude/CLAUDE.md` |
 | **Google Antigravity** | `stdio` / HTTP | Via `Resources` + `brain connect` | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/GEMINI.md` |
 | **OpenCode** | `local` / remote | Via `Resources` + `brain connect` | `~/.config/opencode/opencode.json` | `~/.config/opencode/AGENTS.md` |
-| **Cursor, Windsurf, JetBrains, Zed, Cline, Roo Code** | `brain serve --stdio` or `/mcp` | Via `Resources` + `Prompts` | See [clients/](clients/) | — |
+| **Cursor** | `stdio` / HTTP | Via `Resources` + `brain connect` | `~/.cursor/mcp.json` | `~/.cursor/rules/second-brain.mdc` |
+| **Windsurf, JetBrains, Zed, Cline, Roo Code** | `brain serve --stdio` or `/mcp` | Via `Resources` + `Prompts` | See [clients/](clients/) | — |
 
 > **Why both?** Clients with native **SEP-2640** support automatically discover server-hosted skills (`skills/list`, `skills/get`, `resources/read`), while all other MCP clients get the exact same workflows via `brain connect`'s always-on rules and standard MCP `Resources`.
 
 ---
 
-## MCP Tools (8)
+## MCP Tools
 
 | Tool | Purpose |
 | :--- | :--- |
 | `get_project_context` | Load active decisions, patterns, project summary, and global preferences for a project |
-| `recall` | Search memories with weighted BM25, multilingual Unicode + CJK normalization, project scope, and 1-hop links |
+| `recall` | Search memories with weighted BM25, multilingual Unicode + CJK normalization, optional `[semantic]` RRF hybrid fusion, `source_refs`, and 1-hop links |
 | `list_memories` | Browse recent active memories filtered by project or type |
-| `read_memory` | Read the full Markdown content and metadata of a memory |
-| `remember` | Save a new `decision`, `bugfix`, `pattern`, `preference`, `project`, or `note` |
-| `update_memory` | Update an existing memory in-place (or append notes/keywords) |
+| `read_memory` | Read the full Markdown content and metadata (including typed `relations` and `source_refs`) |
+| `remember` | Save a new `decision`, `bugfix`, `pattern`, `preference`, `project`, or `note` with optional typed `relations` & `source_refs` |
+| `update_memory` | Update an existing memory in-place (or append notes/keywords/relations/source_refs) |
 | `supersede_memory` | Replace an outdated decision with a new one while linking history |
 | `forget_memory` | Safely archive a memory (`status: archived`) without deleting the file |
+| `restore_memory` | Restore an `archived` or `superseded` memory back to `active` |
+| `brain_health` | Audit vault counts, missing summaries, untagged notes, broken links, orphan IDs, and potential duplicates |
 | `open_brain_ui` | Open the interactive **Second Brain Explorer** graph & note UI (MCP App `ui://`) |
 
 ---
@@ -183,8 +186,12 @@ Run any command with `uv run brain <command>` (or `.venv/bin/brain` / `.venv\Scr
 | `brain backup` | `--init [REMOTE_URL]`, `--no-push` | Commit and push `vault/` Markdown notes to any private Git repo |
 | `brain sync` | `--no-pull`, `--no-push` | Two-way Git sync (`commit` → `pull --rebase` → `push` → `reindex`) across multiple devices |
 | `brain prune` | `--older-than N`, `--apply` | Move old `archived`/`superseded` notes to `vault/.archive/` (dry-run by default) |
+| `brain export` | `--format {jsonl,json}`, `--output PATH`, `--include-inactive` | Export non-private memories to portable JSONL or JSON |
+| `brain import` | `<PATH>`, `--format {auto,jsonl,server-memory,markdown}`, `--project` | Import from JSONL/JSON, `@modelcontextprotocol/server-memory`, or Markdown folder |
 | `brain ui` | `--host`, `--port`, `--no-browser` | Launch the local browser Second Brain Explorer UI (loopback only) |
 | `brain token` | — | Generate a secure random Bearer token for remote HTTP mode |
+
+> **Optional Local Semantic Search:** Install `pip install "second-brain-mcp-server[semantic]"` and set `BRAIN_EMBEDDING_PROVIDER=local` to enable zero-API-key ONNX embeddings (`BAAI/bge-small-en-v1.5`) fused with BM25 via Reciprocal Rank Fusion (RRF).
 
 ---
 

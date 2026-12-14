@@ -58,6 +58,8 @@ def build_memory_detail(index: MemoryIndex, memory_id: str) -> dict[str, Any] | 
         "tags": rec.tags,
         "keywords": rec.keywords,
         "links": rec.links,
+        "relations": rec.relations,
+        "source_refs": rec.source_refs,
         "supersedes": rec.supersedes,
         "created_at": rec.created_at,
         "updated_at": rec.updated_at,

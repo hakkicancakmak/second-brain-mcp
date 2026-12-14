@@ -5,14 +5,16 @@ from __future__ import annotations
 import hmac
 import json
 from dataclasses import asdict
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import Field
 from starlette.responses import JSONResponse
 
 from .config import Settings
+from .embeddings import build_embedder
 from .index import MemoryIndex
 from .models import VALID_MEMORY_TYPES, MemoryType, Visibility
 from .security import detect_secret, validate_memory_input
@@ -43,10 +45,12 @@ def _compact_dict(data: dict[str, Any]) -> dict[str, Any]:
 def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
     """Build and configure the MCPServer instance and its backing MemoryIndex."""
     vault = MarkdownVault(settings.vault_dir)
+    embedder = build_embedder(settings.embedding_provider, settings.embedding_model)
     index = MemoryIndex(
         vault=vault,
         db_path=settings.db_path,
         min_score=settings.min_score,
+        embedder=embedder,
         sync_cooldown_sec=1.5,
     )
     index.sync_vault()
@@ -57,17 +61,41 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
     mcp = MCPServer(
         name="second-brain",
         instructions=SERVER_INSTRUCTIONS,
-        version="0.2.0",
+        version="0.3.0",
         extensions=[SkillsExtension(settings.skills_dir)],
     )
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Get Project Context",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
     def get_project_context(
-        project: str,
-        limit: int = 12,
-        budget_chars: int = 6000,
+        project: Annotated[
+            str,
+            Field(description="Exact project or repository name to load active context for (required)."),
+        ],
+        limit: Annotated[
+            int,
+            Field(
+                description="Maximum number of candidate memories before budget trimming (clamped 1-30, default 12)."
+            ),
+        ] = 12,
+        budget_chars: Annotated[
+            int,
+            Field(
+                description="Soft character budget for serialized memory summaries (clamped 500-32000, default 6000)."
+            ),
+        ] = 6000,
     ) -> dict[str, Any]:
-        """Load active decisions, patterns, project summary, and global preferences within a character budget."""
+        """Load an aggregate, character-budgeted bundle of active decisions, patterns, project summary, and global preferences for a project.
+
+        Use at the start of a project task instead of recall or list_memories; private and archived notes are excluded, and `omitted` reports trimmed items.
+        """
         items = index.get_project_context(project=project, limit=max(1, min(limit, 30)))
         budget = max(500, min(budget_chars, 32000))
         kept: list[dict[str, Any]] = []
@@ -90,15 +118,45 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             result["omitted"] = omitted
         return result
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Recall Memories",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
     def recall(
-        query: str,
-        project: str | None = None,
-        memory_type: str | None = None,
-        tags: list[str] | None = None,
-        limit: int = 5,
+        query: Annotated[
+            str,
+            Field(description="Search query string in any language (normalized with Unicode folding and CJK segmentation)."),
+        ],
+        project: Annotated[
+            str | None,
+            Field(
+                description="Optional project scope; boosts matching project notes while still allowing global memories (null searches all)."
+            ),
+        ] = None,
+        memory_type: Annotated[
+            str | None,
+            Field(
+                description="Optional type filter: decision, bugfix, pattern, preference, project, or note (null searches all types)."
+            ),
+        ] = None,
+        tags: Annotated[
+            list[str] | None,
+            Field(description="Optional list of required tags; all specified tags must match (case/diacritic-insensitive)."),
+        ] = None,
+        limit: Annotated[
+            int,
+            Field(description="Maximum ranked results to return (clamped 1-20, default 5)."),
+        ] = 5,
     ) -> dict[str, Any]:
-        """Search memories using multilingual Unicode-normalized weighted BM25 and 1-hop graph links."""
+        """Search active, non-private memories by keyword relevance using weighted BM25 ranking and 1-hop graph links.
+
+        Use for topic/question lookup instead of list_memories (unfiltered chronological browse) or get_project_context (full project brief); returns summaries only, so follow with read_memory for full content.
+        """
         if memory_type and memory_type not in VALID_MEMORY_TYPES:
             return {"error": f"Invalid memory_type '{memory_type}'. Valid: {', '.join(VALID_MEMORY_TYPES)}"}
         results = index.recall(
@@ -115,13 +173,33 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             "results": [_compact_dict(asdict(r)) for r in results],
         }
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Read Memory",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
     def read_memory(
-        memory_id: str,
-        max_chars: int = 8000,
-        offset: int = 0,
+        memory_id: Annotated[
+            str,
+            Field(description="Unique memory ID (e.g., 'dec-use-redis-streams') returned by recall, list_memories, or remember."),
+        ],
+        max_chars: Annotated[
+            int,
+            Field(description="Maximum body characters to return per page (clamped 200-100000, default 8000)."),
+        ] = 8000,
+        offset: Annotated[
+            int,
+            Field(description="Zero-based character offset for paginating long memory bodies (default 0; use `next_offset` if `truncated`)."),
+        ] = 0,
     ) -> dict[str, Any]:
-        """Read the Markdown content and metadata of a specific memory (supports offset/max_chars for long notes)."""
+        """Read the full Markdown body and metadata of a single non-private memory by ID, with offset/max_chars pagination.
+
+        Use after recall, list_memories, or get_project_context to inspect full details; returns `found: false` for missing or private memories without modifying state.
+        """
         rec = index.read_memory(memory_id)
         if rec is None or rec.visibility == "private":
             return {"found": False, "memory_id": memory_id}
@@ -144,6 +222,8 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
                 "tags": rec.tags,
                 "keywords": rec.keywords,
                 "links": rec.links,
+                "relations": rec.relations,
+                "source_refs": rec.source_refs,
                 "created_at": rec.created_at,
                 "updated_at": rec.updated_at,
                 "body": body_slice,
@@ -155,20 +235,73 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             mem_payload["total_chars"] = len(full_body)
         return {"found": True, "memory": mem_payload}
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Remember (Save New Memory)",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
     def remember(
-        title: str,
-        content: str,
-        memory_type: str = "note",
-        summary: str = "",
-        project: str | None = None,
-        tags: list[str] | None = None,
-        keywords: list[str] | None = None,
-        links: list[str] | None = None,
-        visibility: str = "shared",
-        allow_duplicate: bool = False,
+        title: Annotated[
+            str,
+            Field(description="Concise note title (max 500 chars); checked for active duplicates in the same scope unless allow_duplicate=True."),
+        ],
+        content: Annotated[
+            str,
+            Field(description="Atomic Markdown body (recommended 10-30 lines, max 100 KB; secrets/credentials are rejected)."),
+        ],
+        memory_type: Annotated[
+            str,
+            Field(description="Category: decision, bugfix, pattern, preference, project, or note (default 'note')."),
+        ] = "note",
+        summary: Annotated[
+            str,
+            Field(description="Optional 1-2 sentence summary (max 1000 chars); auto-derived from content if omitted."),
+        ] = "",
+        project: Annotated[
+            str | None,
+            Field(description="Optional project/repo name; use null for global notes such as user preferences."),
+        ] = None,
+        tags: Annotated[
+            list[str] | None,
+            Field(description="Optional list of short categorical tags (max 50 items)."),
+        ] = None,
+        keywords: Annotated[
+            list[str] | None,
+            Field(description="5-8 multilingual search keywords (English + user language) to improve recall across languages."),
+        ] = None,
+        links: Annotated[
+            list[str] | None,
+            Field(description="Optional list of related memory IDs to create 1-hop graph links."),
+        ] = None,
+        relations: Annotated[
+            list[dict[str, str]] | None,
+            Field(
+                description=(
+                    "Optional typed graph relations, e.g. [{'target': '<id>', 'type': 'fixes|causes|depends_on|contradicts|part_of|related_to'}]."
+                )
+            ),
+        ] = None,
+        source_refs: Annotated[
+            list[str] | None,
+            Field(description="Optional provenance references (file paths, PRs, commit hashes) indexed for lookup."),
+        ] = None,
+        visibility: Annotated[
+            str,
+            Field(description="'shared' (default, indexed for recall) or 'private' (isolated from shared recall, list, and UI)."),
+        ] = "shared",
+        allow_duplicate: Annotated[
+            bool,
+            Field(description="Set True to save even if an active memory with the same normalized title exists (default False)."),
+        ] = False,
     ) -> dict[str, Any]:
-        """Save a new memory (decision, bugfix, pattern, preference, project, note) to Markdown & index."""
+        """Save a new atomic memory as a Markdown file and index it in SQLite FTS5.
+
+        Use for net-new memories only — use update_memory to edit an existing note or supersede_memory to replace an outdated decision; rejects credentials and duplicate active titles unless `allow_duplicate=True`.
+        """
         size_err = validate_memory_input(
             title=title,
             content=content,
@@ -211,6 +344,8 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             tags=tags,
             keywords=keywords,
             links=links,
+            relations=relations,
+            source_refs=source_refs,
             visibility=vis,
         )
         return {
@@ -220,13 +355,33 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             "project": rec.project,
         }
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="List Memories",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
     def list_memories(
-        project: str | None = None,
-        memory_type: str | None = None,
-        limit: int = 20,
+        project: Annotated[
+            str | None,
+            Field(description="Optional project name filter (null lists across all projects and global notes)."),
+        ] = None,
+        memory_type: Annotated[
+            str | None,
+            Field(description="Optional type filter: decision, bugfix, pattern, preference, project, or note (null lists all types)."),
+        ] = None,
+        limit: Annotated[
+            int,
+            Field(description="Maximum recent active memories to return, ordered newest first (clamped 1-50, default 20)."),
+        ] = 20,
     ) -> dict[str, Any]:
-        """List recent active memories with optional project or memory_type filter."""
+        """List recent active, non-private memories sorted by last updated time, optionally filtered by project or memory_type.
+
+        Use for browsing recent notes or enumerating preferences when you have no search query; use recall for keyword search or get_project_context for a project brief.
+        """
         if memory_type and memory_type not in VALID_MEMORY_TYPES:
             return {"error": f"Invalid memory_type '{memory_type}'. Valid: {', '.join(VALID_MEMORY_TYPES)}"}
         items = index.list_memories(
@@ -241,20 +396,71 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             "memories": [_compact_dict(asdict(item)) for item in items],
         }
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Update Memory",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
     def update_memory(
-        memory_id: str,
-        title: str | None = None,
-        content: str | None = None,
-        append_content: str | None = None,
-        summary: str | None = None,
-        memory_type: str | None = None,
-        project: str | None = None,
-        tags: list[str] | None = None,
-        keywords: list[str] | None = None,
-        links: list[str] | None = None,
+        memory_id: Annotated[
+            str,
+            Field(description="ID of the existing non-private memory to modify (required; returns updated=False if missing/private)."),
+        ],
+        title: Annotated[
+            str | None,
+            Field(description="New title (max 500 chars); omit or pass null to preserve existing title."),
+        ] = None,
+        content: Annotated[
+            str | None,
+            Field(description="Full Markdown body that OVERWRITES existing content; omit or pass null to preserve body (use append_content to add)."),
+        ] = None,
+        append_content: Annotated[
+            str | None,
+            Field(description="Markdown snippet APPENDED to the end of existing body when `content` is null."),
+        ] = None,
+        summary: Annotated[
+            str | None,
+            Field(description="New 1-2 sentence summary (max 1000 chars); omit or pass null to preserve existing summary."),
+        ] = None,
+        memory_type: Annotated[
+            str | None,
+            Field(description="New category (decision, bugfix, pattern, preference, project, note); null preserves existing type."),
+        ] = None,
+        project: Annotated[
+            str | None,
+            Field(description="New project name; pass empty string '' to clear project to global, or null to preserve existing project."),
+        ] = None,
+        tags: Annotated[
+            list[str] | None,
+            Field(description="Replacement tag list (overwrites existing tags when provided; null preserves existing tags)."),
+        ] = None,
+        keywords: Annotated[
+            list[str] | None,
+            Field(description="Replacement multilingual keyword list (overwrites existing keywords when provided; null preserves existing)."),
+        ] = None,
+        links: Annotated[
+            list[str] | None,
+            Field(description="Replacement list of linked memory IDs (overwrites existing links when provided; null preserves existing)."),
+        ] = None,
+        relations: Annotated[
+            list[dict[str, str]] | None,
+            Field(
+                description="Replacement typed relation list [{'target': '<id>', 'type': '...'}]; null preserves existing relations."
+            ),
+        ] = None,
+        source_refs: Annotated[
+            list[str] | None,
+            Field(description="Replacement provenance references (file paths, PRs, commits); null preserves existing refs."),
+        ] = None,
     ) -> dict[str, Any]:
-        """Update an existing memory in-place (metadata, memory_type, project, body, or append_content)."""
+        """Update an existing non-private memory in-place on disk and re-index it.
+
+        Omitted or null parameters preserve existing values, `content` overwrites the body while `append_content` appends to it, and `project=""` clears project scope; use supersede_memory instead when replacing a decision with history, and note that secrets are rejected.
+        """
         if memory_type is not None and memory_type not in VALID_MEMORY_TYPES:
             return {
                 "updated": False,
@@ -299,6 +505,8 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
                 tags=tags,
                 keywords=keywords,
                 links=links,
+                relations=relations,
+                source_refs=source_refs,
             )
         except ValueError as exc:
             return {"updated": False, "error": str(exc)}
@@ -310,16 +518,45 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             "updated_at": rec.updated_at,
         }
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Supersede Memory",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
     def supersede_memory(
-        old_id: str,
-        title: str,
-        content: str,
-        summary: str = "",
-        tags: list[str] | None = None,
-        keywords: list[str] | None = None,
+        old_id: Annotated[
+            str,
+            Field(description="ID of the outdated active non-private memory being replaced (marked 'superseded', never deleted)."),
+        ],
+        title: Annotated[
+            str,
+            Field(description="Title for the replacement memory (max 500 chars)."),
+        ],
+        content: Annotated[
+            str,
+            Field(description="Full Markdown body for the new memory (max 100 KB; secrets are rejected)."),
+        ],
+        summary: Annotated[
+            str,
+            Field(description="Optional 1-2 sentence summary (max 1000 chars); auto-derived from content if omitted."),
+        ] = "",
+        tags: Annotated[
+            list[str] | None,
+            Field(description="Optional tags for the new memory; inherits old memory's tags if omitted."),
+        ] = None,
+        keywords: Annotated[
+            list[str] | None,
+            Field(description="5-8 multilingual keywords for the new memory to support cross-language recall."),
+        ] = None,
     ) -> dict[str, Any]:
-        """Replace an outdated memory with a new one and mark the old memory as superseded."""
+        """Replace an outdated memory by creating a linked successor and marking the old memory as superseded.
+
+        Use instead of update_memory when a past architectural decision changes so history is preserved while recall surfaces only the new decision; fails if `old_id` is missing/private or contains secrets.
+        """
         existing = index.read_memory(old_id)
         if existing is None or existing.visibility == "private":
             return {"saved": False, "error": f"Memory not found: {old_id}"}
@@ -358,9 +595,29 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             "project": new_rec.project,
         }
 
-    @mcp.tool()
-    def forget_memory(memory_id: str, reason: str = "") -> dict[str, Any]:
-        """Safely archive a memory so it no longer appears in recall or project context."""
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Forget (Archive) Memory",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
+    def forget_memory(
+        memory_id: Annotated[
+            str,
+            Field(description="ID of the non-private memory to archive (returns archived=False if missing or private)."),
+        ],
+        reason: Annotated[
+            str,
+            Field(description="Optional short explanation recorded when archiving the memory (default '')."),
+        ] = "",
+    ) -> dict[str, Any]:
+        """Archive a memory non-destructively (`status: archived`) so it is excluded from recall, list_memories, and project context.
+
+        The Markdown file stays on disk (never hard-deleted); use supersede_memory instead when replacing an outdated decision with a new one.
+        """
         existing = index.read_memory(memory_id)
         if existing is None or existing.visibility == "private":
             return {"archived": False, "error": f"Memory not found: {memory_id}"}
@@ -370,9 +627,53 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             return {"archived": False, "error": str(exc)}
         return {"archived": True, "id": rec.id, "status": rec.status}
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Restore Memory",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
+    def restore_memory(
+        memory_id: Annotated[
+            str,
+            Field(description="ID of the archived or superseded non-private memory to restore back to active status."),
+        ],
+    ) -> dict[str, Any]:
+        """Restore an archived or superseded memory back to `status: active` so it appears in recall, list_memories, and project context again.
+
+        Idempotent on already-active memories; use forget_memory to archive again or supersede_memory to replace with a newer note. Returns `restored: false` for missing or private IDs.
+        """
+        existing = index.read_memory(memory_id)
+        if existing is None or existing.visibility == "private":
+            return {"restored": False, "error": f"Memory not found: {memory_id}"}
+        try:
+            rec, already_active = index.restore_memory(memory_id)
+        except ValueError as exc:
+            return {"restored": False, "error": str(exc)}
+        return {
+            "restored": True,
+            "id": rec.id,
+            "status": rec.status,
+            "already_active": already_active,
+        }
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Brain Health",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
     def brain_health() -> dict[str, Any]:
-        """Return read-only vault health metrics: counts, missing summaries, untagged notes, broken links, and largest files."""
+        """Return read-only vault health metrics: note counts, missing summaries, untagged notes, broken links, orphan IDs, potential duplicates, and largest files.
+
+        Use for diagnostics and vault hygiene audits; makes no modifications to disk or index.
+        """
         return index.brain_health()
 
     # MCP App UI (SEP-1865): resource + entrypoint tool + app-only data tools
@@ -400,13 +701,32 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
     @mcp.tool(
         name="open_brain_ui",
         title="Open Second Brain Explorer",
-        description="Open the interactive Second Brain graph and note explorer UI.",
+        description=(
+            "Open the interactive Second Brain Explorer UI (`ui://`) to browse notes, wikilink connections, "
+            "and supersedes chains visually; read-only and accepts empty arguments for default view."
+        ),
+        annotations=ToolAnnotations(
+            title="Open Second Brain Explorer",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
         meta=pane_meta,
     )
     def open_brain_ui(
-        project: str | None = None,
-        memory_id: str | None = None,
-        include_inactive: bool = False,
+        project: Annotated[
+            str | None,
+            Field(description="Optional project name to pre-filter the graph (null shows all projects)."),
+        ] = None,
+        memory_id: Annotated[
+            str | None,
+            Field(description="Optional memory ID to pre-select and open in the detail drawer (null opens overview)."),
+        ] = None,
+        include_inactive: Annotated[
+            bool,
+            Field(description="Include archived and superseded memories in the graph (default False)."),
+        ] = False,
     ) -> CallToolResult:
         """Open the interactive Second Brain graph and note explorer UI."""
         graph = index.get_graph(project=project, include_inactive=include_inactive)
@@ -428,13 +748,31 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
 
     @mcp.tool(
         name="app_get_graph",
-        description="App-only tool: fetch the Second Brain graph and optional search matches.",
+        description=(
+            "App-only read tool used by the Explorer UI to fetch non-private graph nodes, edges, and optional search matches."
+        ),
+        annotations=ToolAnnotations(
+            title="App Get Graph",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
         meta={"ui": {"visibility": ["app"]}},
     )
     def app_get_graph(
-        project: str | None = None,
-        include_inactive: bool = False,
-        query: str | None = None,
+        project: Annotated[
+            str | None,
+            Field(description="Optional project name filter (null returns all projects)."),
+        ] = None,
+        include_inactive: Annotated[
+            bool,
+            Field(description="Include superseded and archived memories (default False)."),
+        ] = False,
+        query: Annotated[
+            str | None,
+            Field(description="Optional search query to compute matching node IDs for UI highlighting."),
+        ] = None,
     ) -> dict[str, Any]:
         """App-only tool for Explorer UI graph refresh and search."""
         proj = (project or "").strip() or None
@@ -452,10 +790,24 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
 
     @mcp.tool(
         name="app_read_memory",
-        description="App-only tool: read a non-private memory detail and 1-hop connections.",
+        description=(
+            "App-only read tool used by the Explorer UI to inspect a single non-private memory and its 1-hop connections."
+        ),
+        annotations=ToolAnnotations(
+            title="App Read Memory",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
         meta={"ui": {"visibility": ["app"]}},
     )
-    def app_read_memory(memory_id: str) -> dict[str, Any]:
+    def app_read_memory(
+        memory_id: Annotated[
+            str,
+            Field(description="Unique ID of the non-private memory to load for the detail drawer."),
+        ],
+    ) -> dict[str, Any]:
         """App-only tool for Explorer UI note detail inspection."""
         detail = build_memory_detail(index, memory_id)
         if detail is None:

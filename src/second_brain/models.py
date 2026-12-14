@@ -18,6 +18,16 @@ VALID_MEMORY_TYPES: tuple[str, ...] = (
     "note",
 )
 
+VALID_RELATION_TYPES: tuple[str, ...] = (
+    "related_to",
+    "fixes",
+    "causes",
+    "depends_on",
+    "contradicts",
+    "part_of",
+    "supersedes",
+)
+
 TYPE_TO_FOLDER: dict[str, str] = {
     "decision": "decisions",
     "bugfix": "bugfixes",
@@ -44,6 +54,8 @@ class MemoryRecord:
     tags: list[str] = field(default_factory=list)
     keywords: list[str] = field(default_factory=list)
     links: list[str] = field(default_factory=list)
+    relations: list[dict[str, str]] = field(default_factory=list)
+    source_refs: list[str] = field(default_factory=list)
     created_at: str = ""
     updated_at: str = ""
     file_path: str = ""

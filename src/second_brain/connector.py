@@ -173,6 +173,12 @@ def detect_installed_ides(
     if (home_dir / ".config" / "opencode").exists():
         detected.append("opencode")
 
+    if (home_dir / ".claude").exists() or (home_dir / ".claude.json").exists():
+        detected.append("claude")
+
+    if (home_dir / ".cursor").exists():
+        detected.append("cursor")
+
     return detected
 
 
@@ -203,7 +209,7 @@ def connect_ides(
 
     raw_selected = {i.strip().lower() for i in ides if i.strip()}
     if "all" in raw_selected:
-        selected = {"antigravity", "vscode", "opencode"}
+        selected = {"antigravity", "vscode", "opencode", "claude", "cursor"}
     elif "auto" in raw_selected or not raw_selected:
         detected = detect_installed_ides(home_dir, appdata_dir, plat)
         selected = set(detected) if detected else {"antigravity", "vscode", "opencode"}
@@ -308,6 +314,57 @@ def connect_ides(
                 _write_text_file(
                     home_dir / ".agents" / "skills" / "second-brain" / "SKILL.md",
                     LOCAL_SKILL_WRAPPER,
+                    dry_run=dry_run,
+                )
+            )
+
+    if "claude" in selected:
+        claude_mcp = home_dir / ".claude.json"
+        if mode == "stdio":
+            claude_entry: dict[str, Any] = {
+                "type": "stdio",
+                "command": cmd[0],
+                "args": cmd[1:],
+                "env": env_map,
+            }
+        else:
+            claude_entry = {
+                "type": "http",
+                "url": url,
+                "headers": {"Authorization": f"Bearer {token}"},
+            }
+        actions.append(upsert_json_server(claude_mcp, "mcpServers", "second-brain", claude_entry, dry_run=dry_run))
+        if install_rules:
+            actions.append(
+                upsert_marked_block(home_dir / ".claude" / "CLAUDE.md", ALWAYS_ON_RULE, dry_run=dry_run)
+            )
+
+    if "cursor" in selected:
+        cursor_mcp = home_dir / ".cursor" / "mcp.json"
+        if mode == "stdio":
+            cursor_entry: dict[str, Any] = {
+                "command": cmd[0],
+                "args": cmd[1:],
+                "env": env_map,
+            }
+        else:
+            cursor_entry = {
+                "url": url,
+                "headers": {"Authorization": f"Bearer {token}"},
+            }
+        actions.append(upsert_json_server(cursor_mcp, "mcpServers", "second-brain", cursor_entry, dry_run=dry_run))
+        if install_rules:
+            cursor_rule = (
+                "---\n"
+                "description: Second Brain MCP always-on memory rule\n"
+                "alwaysApply: true\n"
+                "---\n\n"
+                f"{ALWAYS_ON_RULE}\n"
+            )
+            actions.append(
+                _write_text_file(
+                    home_dir / ".cursor" / "rules" / "second-brain.mdc",
+                    cursor_rule,
                     dry_run=dry_run,
                 )
             )

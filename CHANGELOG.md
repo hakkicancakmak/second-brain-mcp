@@ -2,6 +2,16 @@
 
 All notable changes to **Second Brain MCP** will be documented in this file.
 
+## [0.3.0] - 2026-12-14
+
+### Added
+- **TDQS Grade-A MCP Tool Schemas & Annotations:** Added `Annotated[..., Field(description=...)]` to 100% of tool parameters across all 13 MCP tools, explicit `ToolAnnotations` (`read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`), and sibling-tool disambiguation + side-effect documentation.
+- **Claude Code & Cursor Auto-Connect:** Extended `brain connect` auto-detection and configuration to Claude Code (`~/.claude.json` + `~/.claude/CLAUDE.md`) and Cursor (`~/.cursor/mcp.json` + `~/.cursor/rules/second-brain.mdc`).
+- **Memory Lifecycle & Migration (`restore_memory`, `brain export`, `brain import`):** Added `restore_memory` MCP tool to reactivate archived/superseded notes, plus portable export/import supporting JSONL/JSON, Markdown folders, and `@modelcontextprotocol/server-memory` knowledge graphs.
+- **Typed Graph Relations & Provenance (`relations`, `source_refs`):** Support typed edges (`fixes`, `causes`, `depends_on`, `contradicts`, `part_of`, `related_to`, `supersedes`) via frontmatter or `[[target|relation_type]]`, plus indexed `source_refs` file/PR/commit provenance.
+- **Optional Local Semantic Hybrid Search (`[semantic]`):** Added zero-API-key `LocalOnnxEmbedder` (`fastembed`) with SQLite `content_hash` vector caching and BM25 + Cosine Reciprocal Rank Fusion (`RRF`).
+- **Enhanced `brain_health` Diagnostics:** Added `orphan_ids` and `potential_duplicates` near-duplicate detection.
+
 ## [0.2.0] - 2026-12-09
 
 ### Changed

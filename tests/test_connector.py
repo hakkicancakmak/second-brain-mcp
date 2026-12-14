@@ -103,3 +103,25 @@ def test_connect_auto_detects_only_installed_ides(tmp_path: Path):
     assert (home / ".copilot" / "mcp-config.json").exists()
     assert not (home / ".gemini").exists()
     assert not (home / ".config" / "opencode").exists()
+
+
+def test_connect_claude_and_cursor_auto_detect_and_idempotency(tmp_path: Path):
+    home = tmp_path / "home"
+    appdata = tmp_path / "appdata"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".cursor").mkdir(parents=True)
+    s = _settings(tmp_path)
+
+    connect_ides(s, mode="stdio", ides=("auto",), home=home, appdata=appdata, platform="linux")
+    connect_ides(s, mode="stdio", ides=("auto",), home=home, appdata=appdata, platform="linux")
+
+    claude_cfg = json.loads((home / ".claude.json").read_text(encoding="utf-8"))
+    assert claude_cfg["mcpServers"]["second-brain"]["type"] == "stdio"
+    claude_md = (home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8")
+    assert claude_md.count(MARKER_START) == 1
+
+    cursor_cfg = json.loads((home / ".cursor" / "mcp.json").read_text(encoding="utf-8"))
+    assert "second-brain" in cursor_cfg["mcpServers"]
+    cursor_rule = (home / ".cursor" / "rules" / "second-brain.mdc").read_text(encoding="utf-8")
+    assert "alwaysApply: true" in cursor_rule
+    assert "# Second Brain (Always-On Memory Rule)" in cursor_rule

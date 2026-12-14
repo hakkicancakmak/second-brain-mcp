@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .embeddings import cosine_similarity, reciprocal_rank_fusion
 from .models import (
     VALID_MEMORY_TYPES,
     Embedder,
@@ -31,7 +32,7 @@ from .text_utils import (
     normalize_tags,
     normalize_text,
 )
-from .vault import MarkdownVault
+from .vault import MarkdownVault, normalize_relations, normalize_source_refs
 
 
 def _parse_iso(ts: str) -> datetime | None:
@@ -142,6 +143,8 @@ class MemoryIndex:
                     tags_json TEXT NOT NULL,
                     keywords_json TEXT NOT NULL,
                     links_json TEXT NOT NULL,
+                    relations_json TEXT NOT NULL DEFAULT '[]',
+                    source_refs_json TEXT NOT NULL DEFAULT '[]',
                     body TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -168,13 +171,39 @@ class MemoryIndex:
                 CREATE TABLE IF NOT EXISTS memory_links (
                     source_id TEXT NOT NULL,
                     target_id TEXT NOT NULL,
+                    relation_type TEXT NOT NULL DEFAULT 'link',
                     PRIMARY KEY (source_id, target_id)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_memory_links_target
                     ON memory_links (target_id);
+
+                CREATE TABLE IF NOT EXISTS memory_embeddings (
+                    id TEXT PRIMARY KEY,
+                    model TEXT NOT NULL,
+                    vector_json TEXT NOT NULL,
+                    content_hash TEXT NOT NULL
+                );
                 """
             )
+            mem_cols = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(memories)").fetchall()
+            }
+            if "relations_json" not in mem_cols:
+                self._conn.execute(
+                    "ALTER TABLE memories ADD COLUMN relations_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "source_refs_json" not in mem_cols:
+                self._conn.execute(
+                    "ALTER TABLE memories ADD COLUMN source_refs_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            link_cols = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(memory_links)").fetchall()
+            }
+            if "relation_type" not in link_cols:
+                self._conn.execute(
+                    "ALTER TABLE memory_links ADD COLUMN relation_type TEXT NOT NULL DEFAULT 'link'"
+                )
 
     def sync_vault(self) -> dict[str, int]:
         """Incrementally synchronize the SQLite index with the Markdown vault."""
@@ -212,15 +241,16 @@ class MemoryIndex:
         conn.execute("DELETE FROM memories WHERE id = ?", (mem_id,))
         conn.execute("DELETE FROM memories_fts WHERE id = ?", (mem_id,))
         conn.execute("DELETE FROM memory_links WHERE source_id = ? OR target_id = ?", (mem_id, mem_id))
+        conn.execute("DELETE FROM memory_embeddings WHERE id = ?", (mem_id,))
 
     def _upsert_in_tx(self, conn: sqlite3.Connection, rec: MemoryRecord) -> None:
         conn.execute(
             """
             INSERT INTO memories (
                 id, title, memory_type, project, status, supersedes, visibility,
-                summary, tags_json, keywords_json, links_json, body,
-                created_at, updated_at, file_path, content_hash
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                summary, tags_json, keywords_json, links_json, relations_json, source_refs_json,
+                body, created_at, updated_at, file_path, content_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 title=excluded.title,
                 memory_type=excluded.memory_type,
@@ -232,6 +262,8 @@ class MemoryIndex:
                 tags_json=excluded.tags_json,
                 keywords_json=excluded.keywords_json,
                 links_json=excluded.links_json,
+                relations_json=excluded.relations_json,
+                source_refs_json=excluded.source_refs_json,
                 body=excluded.body,
                 created_at=excluded.created_at,
                 updated_at=excluded.updated_at,
@@ -250,6 +282,8 @@ class MemoryIndex:
                 json.dumps(rec.tags, ensure_ascii=False),
                 json.dumps(rec.keywords, ensure_ascii=False),
                 json.dumps(rec.links, ensure_ascii=False),
+                json.dumps(rec.relations, ensure_ascii=False),
+                json.dumps(rec.source_refs, ensure_ascii=False),
                 rec.body,
                 rec.created_at,
                 rec.updated_at,
@@ -258,6 +292,7 @@ class MemoryIndex:
             ),
         )
 
+        kw_and_refs = " ".join([*rec.keywords, *rec.source_refs])
         conn.execute("DELETE FROM memories_fts WHERE id = ?", (rec.id,))
         conn.execute(
             """
@@ -268,18 +303,57 @@ class MemoryIndex:
                 rec.id,
                 normalize_text(rec.title),
                 normalize_text(" ".join(rec.tags)),
-                normalize_text(" ".join(rec.keywords)),
+                normalize_text(kw_and_refs),
                 normalize_text(rec.summary),
                 normalize_text(rec.body),
             ),
         )
 
+        rel_type_by_target: dict[str, str] = {}
+        for rel in rec.relations:
+            t = rel.get("target", "").strip()
+            rt = rel.get("type", "related_to").strip()
+            if t and t not in rel_type_by_target:
+                rel_type_by_target[t] = rt
+
         conn.execute("DELETE FROM memory_links WHERE source_id = ?", (rec.id,))
         for target in rec.links:
+            rtype = rel_type_by_target.get(target, "link")
             conn.execute(
-                "INSERT OR IGNORE INTO memory_links (source_id, target_id) VALUES (?, ?)",
-                (rec.id, target),
+                "INSERT OR IGNORE INTO memory_links (source_id, target_id, relation_type) VALUES (?, ?, ?)",
+                (rec.id, target, rtype),
             )
+
+        if not isinstance(self.embedder, NullEmbedder) and rec.visibility != "private":
+            existing_emb = conn.execute(
+                "SELECT content_hash FROM memory_embeddings WHERE id = ?", (rec.id,)
+            ).fetchone()
+            if existing_emb is None or existing_emb["content_hash"] != rec.content_hash:
+                emb_text = "\n".join(
+                    part
+                    for part in [
+                        rec.title,
+                        rec.summary,
+                        " ".join(rec.tags),
+                        " ".join(rec.keywords),
+                        rec.body,
+                    ]
+                    if part
+                )
+                vec = self.embedder.embed_text(emb_text)
+                if vec:
+                    model_id = str(getattr(self.embedder, "model_name", "custom"))
+                    conn.execute(
+                        """
+                        INSERT INTO memory_embeddings (id, model, vector_json, content_hash)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            model=excluded.model,
+                            vector_json=excluded.vector_json,
+                            content_hash=excluded.content_hash
+                        """,
+                        (rec.id, model_id, json.dumps(vec), rec.content_hash),
+                    )
 
     def remember(
         self,
@@ -291,6 +365,8 @@ class MemoryIndex:
         tags: list[str] | None = None,
         keywords: list[str] | None = None,
         links: list[str] | None = None,
+        relations: list[dict[str, str]] | None = None,
+        source_refs: list[str] | None = None,
         visibility: Visibility = "shared",
         supersedes: str | None = None,
     ) -> MemoryRecord:
@@ -309,6 +385,8 @@ class MemoryIndex:
             tags=normalize_tags(tags),
             keywords=[k.strip() for k in (keywords or []) if k.strip()],
             links=[l.strip() for l in (links or []) if l.strip()],
+            relations=normalize_relations(relations, self_id=mem_id),
+            source_refs=normalize_source_refs(source_refs),
         )
         saved = self.vault.save_record(record)
         with self._lock, self._conn:
@@ -342,6 +420,8 @@ class MemoryIndex:
         tags: list[str] | None = None,
         keywords: list[str] | None = None,
         links: list[str] | None = None,
+        relations: list[dict[str, str]] | None = None,
+        source_refs: list[str] | None = None,
     ) -> MemoryRecord:
         """Update an existing non-archived memory in-place in Markdown and SQLite."""
         if memory_type is not None and memory_type not in VALID_MEMORY_TYPES:
@@ -374,6 +454,10 @@ class MemoryIndex:
             rec.keywords = [k.strip() for k in keywords if k.strip()]
         if links is not None:
             rec.links = [l.strip() for l in links if l.strip()]
+        if relations is not None:
+            rec.relations = normalize_relations(relations, self_id=rec.id)
+        if source_refs is not None:
+            rec.source_refs = normalize_source_refs(source_refs)
 
         saved = self.vault.save_record(rec)
         new_path = Path(saved.file_path)
@@ -439,6 +523,21 @@ class MemoryIndex:
         self._last_vault_sig = self._vault_signature()
         self._last_sync_check = time.monotonic()
         return saved
+
+    def restore_memory(self, memory_id: str) -> tuple[MemoryRecord, bool]:
+        """Restore an archived or superseded memory back to active status."""
+        rec = self.read_memory(memory_id)
+        if rec is None:
+            raise ValueError(f"Memory not found: {memory_id}")
+        if rec.status == "active":
+            return rec, True
+        rec.status = "active"
+        saved = self.vault.save_record(rec)
+        with self._lock, self._conn:
+            self._upsert_in_tx(self._conn, saved)
+        self._last_vault_sig = self._vault_signature()
+        self._last_sync_check = time.monotonic()
+        return saved, False
 
     def list_memories(
         self,
@@ -674,6 +773,83 @@ class MemoryIndex:
                 )
 
         scored.sort(key=lambda r: r.score, reverse=True)
+
+        # Optional hybrid semantic RRF fusion when an Embedder is configured.
+        if not isinstance(self.embedder, NullEmbedder):
+            query_vec = self.embedder.embed_text(query)
+            if query_vec:
+                sem_where = ["m.visibility != 'private'", "m.status != 'archived'"]
+                sem_params: list[object] = []
+                if not include_superseded:
+                    sem_where.append("m.status = 'active'")
+                if project:
+                    sem_where.append("(m.project = ? OR m.project IS NULL)")
+                    sem_params.append(project)
+                if memory_type:
+                    sem_where.append("m.memory_type = ?")
+                    sem_params.append(memory_type)
+
+                with self._lock:
+                    emb_rows = self._conn.execute(
+                        f"""
+                        SELECT m.id, m.title, m.memory_type, m.project, m.summary,
+                               m.tags_json, m.updated_at, e.vector_json
+                        FROM memory_embeddings e
+                        JOIN memories m ON m.id = e.id
+                        WHERE {' AND '.join(sem_where)}
+                        """,
+                        sem_params,
+                    ).fetchall()
+
+                    sem_hits: list[tuple[float, SearchResult]] = []
+                    for erow in emb_rows:
+                        row_tags = json.loads(erow["tags_json"])
+                        if required_tags:
+                            norm_row_tags = {
+                                normalize_text(normalize_tag(t))
+                                for t in row_tags
+                                if normalize_tag(t)
+                            }
+                            if not required_tags.issubset(norm_row_tags):
+                                continue
+                        vec = json.loads(erow["vector_json"])
+                        cos = cosine_similarity(query_vec, vec)
+                        if project and erow["project"] == project:
+                            cos *= 1.1
+                        if cos >= 0.45:
+                            sem_hits.append(
+                                (
+                                    cos,
+                                    SearchResult(
+                                        id=erow["id"],
+                                        title=erow["title"],
+                                        memory_type=erow["memory_type"],
+                                        project=erow["project"],
+                                        summary=erow["summary"],
+                                        tags=row_tags,
+                                        score=round(cos, 4),
+                                        updated_at=erow["updated_at"],
+                                        related_ids=self._related_ids(self._conn, erow["id"]),
+                                    ),
+                                )
+                            )
+
+                if sem_hits:
+                    sem_hits.sort(key=lambda pair: pair[0], reverse=True)
+                    fts_order = [r.id for r in scored]
+                    sem_order = [sr.id for _, sr in sem_hits]
+                    rrf_scores = reciprocal_rank_fusion([fts_order, sem_order])
+                    by_id: dict[str, SearchResult] = {r.id: r for r in scored}
+                    for _, sr in sem_hits:
+                        if sr.id not in by_id:
+                            by_id[sr.id] = sr
+                    fused = sorted(
+                        by_id.values(),
+                        key=lambda r: (rrf_scores.get(r.id, 0.0), r.score),
+                        reverse=True,
+                    )
+                    return fused[:limit]
+
         return scored[:limit]
 
     def stats(self) -> dict[str, int]:
@@ -829,6 +1005,53 @@ class MemoryIndex:
             for r in broken_rows
         ]
 
+        with self._lock:
+            linked_rows = self._conn.execute(
+                "SELECT source_id, target_id FROM memory_links"
+            ).fetchall()
+            active_rows = self._conn.execute(
+                """
+                SELECT id, title, memory_type, project, keywords_json
+                FROM memories
+                WHERE status = 'active' AND visibility != 'private'
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+
+        linked_ids = {str(r["source_id"]) for r in linked_rows} | {
+            str(r["target_id"]) for r in linked_rows
+        }
+        orphan_ids = [
+            str(r["id"])
+            for r in active_rows
+            if str(r["memory_type"]) != "preference" and str(r["id"]) not in linked_ids
+        ]
+
+        # Detect potential near-duplicate pairs within same project scope via token Jaccard
+        tokenized_items: list[tuple[str, str | None, set[str]]] = []
+        for r in active_rows:
+            kws = " ".join(json.loads(r["keywords_json"]))
+            toks = extract_words(normalize_text(f"{r['title']} {kws}"))
+            if toks:
+                tokenized_items.append((str(r["id"]), r["project"], toks))
+
+        potential_duplicates: list[dict[str, object]] = []
+        for i in range(len(tokenized_items)):
+            id_a, proj_a, toks_a = tokenized_items[i]
+            for j in range(i + 1, len(tokenized_items)):
+                id_b, proj_b, toks_b = tokenized_items[j]
+                if proj_a != proj_b:
+                    continue
+                union = toks_a | toks_b
+                if not union:
+                    continue
+                sim = len(toks_a & toks_b) / len(union)
+                if sim >= 0.55:
+                    potential_duplicates.append(
+                        {"a": id_a, "b": id_b, "similarity": round(sim, 2)}
+                    )
+        potential_duplicates.sort(key=lambda item: float(item["similarity"]), reverse=True)
+
         return {
             "counts_by_status": counts_by_status,
             "counts_by_type": counts_by_type,
@@ -836,6 +1059,8 @@ class MemoryIndex:
             "missing_summary_ids": missing_summary_ids,
             "untagged_ids": untagged_ids,
             "broken_links": broken_links,
+            "orphan_ids": orphan_ids,
+            "potential_duplicates": potential_duplicates[:10],
             "total_bytes": total_bytes,
             "largest_files": sized[:5],
         }
@@ -926,28 +1151,40 @@ class MemoryIndex:
             seen_edges: set[tuple[str, str, str]] = set()
             degree_map: dict[str, int] = {}
 
-            def _add_edge(src: str, dst: str, kind: str) -> None:
+            def _add_edge(src: str, dst: str, kind: str, relation_type: str = "link") -> None:
                 if src == dst or src not in node_ids or dst not in node_ids:
                     return
                 key = (src, dst, kind)
                 if key in seen_edges:
                     return
                 seen_edges.add(key)
-                edges.append({"source": src, "target": dst, "kind": kind})
+                edges.append(
+                    {
+                        "source": src,
+                        "target": dst,
+                        "kind": kind,
+                        "relation_type": relation_type,
+                    }
+                )
                 degree_map[src] = degree_map.get(src, 0) + 1
                 degree_map[dst] = degree_map.get(dst, 0) + 1
 
             if node_ids:
                 link_rows = self._conn.execute(
-                    "SELECT source_id, target_id FROM memory_links"
+                    "SELECT source_id, target_id, relation_type FROM memory_links"
                 ).fetchall()
                 for lr in link_rows:
-                    _add_edge(lr["source_id"], lr["target_id"], "link")
+                    _add_edge(
+                        lr["source_id"],
+                        lr["target_id"],
+                        "link",
+                        str(lr["relation_type"] or "link"),
+                    )
 
             for row in rows:
                 sup = row["supersedes"]
                 if sup:
-                    _add_edge(row["id"], sup, "supersedes")
+                    _add_edge(row["id"], sup, "supersedes", "supersedes")
 
         nodes: list[dict[str, Any]] = []
         by_type: dict[str, int] = {}

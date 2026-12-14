@@ -19,6 +19,7 @@ from .index import MemoryIndex
 from .selftest import run_stdio_smoke_test
 from .server import create_asgi_app
 from .skills_loader import load_skills
+from .transfer import export_memories, import_memories
 from .vault import MarkdownVault
 from .web_ui import create_ui_app
 
@@ -62,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     conn_p.add_argument(
         "--ides",
         default="auto",
-        help="Comma-separated IDEs: auto, all, antigravity, vscode, opencode (default: auto)",
+        help="Comma-separated IDEs: auto, all, antigravity, vscode, opencode, claude, cursor (default: auto)",
     )
     conn_p.add_argument("--dry-run", action="store_true", help="Preview changes without writing files")
     conn_p.add_argument("--no-rules", action="store_true", help="Skip always-on global rules")
@@ -114,6 +115,24 @@ def main(argv: list[str] | None = None) -> int:
     ui_p.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1)")
     ui_p.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
     ui_p.add_argument("--no-browser", action="store_true", help="Do not auto-open browser")
+
+    exp_p = sub.add_parser("export", help="Export non-private memories to JSONL or JSON")
+    exp_p.add_argument("--format", choices=["jsonl", "json"], default="jsonl", help="Export format")
+    exp_p.add_argument("--output", default="", help="Output file path (prints to stdout if omitted)")
+    exp_p.add_argument("--include-inactive", action="store_true", help="Include archived/superseded memories")
+
+    imp_p = sub.add_parser(
+        "import",
+        help="Import memories from JSONL/JSON, @modelcontextprotocol/server-memory JSONL, or Markdown folder",
+    )
+    imp_p.add_argument("path", help="Source file or Markdown directory path")
+    imp_p.add_argument(
+        "--format",
+        choices=["auto", "jsonl", "server-memory", "markdown"],
+        default="auto",
+        help="Source format (default: auto)",
+    )
+    imp_p.add_argument("--project", default=None, help="Default project scope for imported memories")
 
     args = parser.parse_args(argv)
     settings = Settings.from_env()
@@ -221,6 +240,35 @@ def main(argv: list[str] | None = None) -> int:
                 exit_code = 1
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return exit_code
+
+    if args.command == "export":
+        vault = MarkdownVault(settings.vault_dir)
+        index = MemoryIndex(vault=vault, db_path=settings.db_path, min_score=settings.min_score)
+        index.sync_vault()
+        out_path = Path(args.output).expanduser().resolve() if args.output else None
+        res = export_memories(
+            index,
+            output_path=out_path,
+            fmt=args.format,
+            include_inactive=args.include_inactive,
+        )
+        if out_path is None:
+            print(res["payload"], end="")
+        else:
+            print(json.dumps({"count": res["count"], "format": res["format"], "output": res["output"]}, indent=2))
+        return 0
+
+    if args.command == "import":
+        src = Path(args.path).expanduser().resolve()
+        if not src.exists():
+            print(f"ERROR: Source path not found: {src}", file=sys.stderr)
+            return 2
+        vault = MarkdownVault(settings.vault_dir)
+        index = MemoryIndex(vault=vault, db_path=settings.db_path, min_score=settings.min_score)
+        index.sync_vault()
+        res = import_memories(index, src, fmt=args.format, default_project=args.project)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
 
     if args.command == "reindex":
         vault = MarkdownVault(settings.vault_dir)

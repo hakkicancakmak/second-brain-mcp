@@ -12,10 +12,18 @@ from typing import Any
 
 import yaml
 
-from .models import TYPE_TO_FOLDER, VALID_MEMORY_TYPES, MemoryRecord, MemoryStatus, MemoryType, Visibility
+from .models import (
+    TYPE_TO_FOLDER,
+    VALID_MEMORY_TYPES,
+    VALID_RELATION_TYPES,
+    MemoryRecord,
+    MemoryStatus,
+    MemoryType,
+    Visibility,
+)
 from .text_utils import slugify
 
-_WIKILINK_RE = re.compile(r"\[\[([a-zA-Z0-9_.\-/]+)(?:\|[^\]]+)?\]\]")
+_WIKILINK_RE = re.compile(r"\[\[([a-zA-Z0-9_.\-/]+)(?:\|([^\]]+))?\]\]")
 _TYPE_PREFIX = {
     "decision": "dec",
     "bugfix": "fix",
@@ -46,6 +54,55 @@ def extract_wikilinks(body: str) -> list[str]:
             seen.add(target)
             links.append(target)
     return links
+
+
+def extract_typed_wikilinks(body: str) -> list[dict[str, str]]:
+    """Extract [[target|relation_type]] when alias matches a valid typed relation."""
+    seen: set[tuple[str, str]] = set()
+    relations: list[dict[str, str]] = []
+    for match in _WIKILINK_RE.finditer(body or ""):
+        target = match.group(1).strip()
+        alias = (match.group(2) or "").strip().lower()
+        if target and alias in VALID_RELATION_TYPES:
+            key = (target, alias)
+            if key not in seen:
+                seen.add(key)
+                relations.append({"target": target, "type": alias})
+    return relations
+
+
+def normalize_relations(raw: Any, self_id: str = "") -> list[dict[str, str]]:
+    """Normalize relation entries into deduplicated {'target', 'type'} dicts."""
+    if not raw or not isinstance(raw, list):
+        return []
+    seen: set[tuple[str, str]] = set()
+    out: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        target = str(item.get("target") or "").strip()
+        if not target or target == self_id:
+            continue
+        rtype = str(item.get("type") or "related_to").strip().lower()
+        if rtype not in VALID_RELATION_TYPES:
+            rtype = "related_to"
+        key = (target, rtype)
+        if key not in seen:
+            seen.add(key)
+            out.append({"target": target, "type": rtype})
+    return out
+
+
+def normalize_source_refs(raw: Any) -> list[str]:
+    """Normalize provenance references (file paths, PRs, commit hashes) into unique strings."""
+    items = _ensure_list(raw)
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
 
 
 def _fallback_summary(body: str, max_len: int = 180) -> str:
@@ -149,8 +206,18 @@ class MarkdownVault:
             record.created_at = now
         record.updated_at = now
 
+        record.relations = normalize_relations(
+            [*record.relations, *extract_typed_wikilinks(record.body)],
+            self_id=record.id,
+        )
+        record.source_refs = normalize_source_refs(record.source_refs)
+
         combined_links: list[str] = []
-        for link in [*record.links, *extract_wikilinks(record.body)]:
+        for link in [
+            *record.links,
+            *(r["target"] for r in record.relations),
+            *extract_wikilinks(record.body),
+        ]:
             if link not in combined_links and link != record.id:
                 combined_links.append(link)
         record.links = combined_links
@@ -168,9 +235,13 @@ class MarkdownVault:
             "tags": record.tags,
             "keywords": record.keywords,
             "links": record.links,
-            "created_at": record.created_at,
-            "updated_at": record.updated_at,
         }
+        if record.relations:
+            meta["relations"] = record.relations
+        if record.source_refs:
+            meta["source_refs"] = record.source_refs
+        meta["created_at"] = record.created_at
+        meta["updated_at"] = record.updated_at
         rendered = _dump_markdown(meta, record.body)
         target = Path(record.file_path) if record.file_path else self.path_for(record.memory_type, record.id)
         _atomic_write(target, rendered)
@@ -200,10 +271,16 @@ class MarkdownVault:
         supersedes_val = meta.get("supersedes")
         supersedes = str(supersedes_val).strip() if supersedes_val else None
 
+        relations = normalize_relations(
+            [*(meta.get("relations") or []), *extract_typed_wikilinks(body)],
+            self_id=mem_id,
+        )
+        source_refs = normalize_source_refs(meta.get("source_refs"))
+
         links = _ensure_list(meta.get("links"))
-        for wl in extract_wikilinks(body):
-            if wl not in links and wl != mem_id:
-                links.append(wl)
+        for target in [*(r["target"] for r in relations), *extract_wikilinks(body)]:
+            if target not in links and target != mem_id:
+                links.append(target)
 
         return MemoryRecord(
             id=mem_id,
@@ -218,6 +295,8 @@ class MarkdownVault:
             tags=_ensure_list(meta.get("tags")),
             keywords=_ensure_list(meta.get("keywords")),
             links=links,
+            relations=relations,
+            source_refs=source_refs,
             created_at=str(meta.get("created_at") or "").strip(),
             updated_at=str(meta.get("updated_at") or "").strip(),
             file_path=str(path),

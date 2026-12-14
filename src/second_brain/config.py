@@ -37,6 +37,7 @@ class Settings:
     port: int = 8765
     auth_token: str = ""
     embedding_provider: str = "none"
+    embedding_model: str = ""
     min_score: float = 0.15
     backup_repo: str = ""
 
@@ -69,6 +70,7 @@ class Settings:
             port=int(get("BRAIN_PORT", "8765")),
             auth_token=get("BRAIN_AUTH_TOKEN", "").strip(),
             embedding_provider=get("BRAIN_EMBEDDING_PROVIDER", "none").strip().lower(),
+            embedding_model=get("BRAIN_EMBEDDING_MODEL", "").strip(),
             min_score=float(get("BRAIN_MIN_SCORE", "0.15")),
             backup_repo=get("BRAIN_BACKUP_REPO", "").strip(),
         )
