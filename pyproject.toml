@@ -1,6 +1,6 @@
 [project]
 name = "second-brain-mcp-server"
-version = "0.3.0"
+version = "0.4.0"
 description = "Cross-IDE, Markdown-first, SQLite FTS5 MCP Second Brain server"
 readme = "README.md"
 license = { text = "MIT" }

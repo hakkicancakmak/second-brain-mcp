@@ -1,39 +1,46 @@
-"""Streamable HTTP MCP server with Bearer auth, /health, tools, resources, and prompts."""
+"""Streamable HTTP & stdio MCP server with Bearer/Tailscale auth, REST API, tools, resources, and prompts."""
 
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 from dataclasses import asdict
+from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import parse_qs
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field
-from starlette.responses import JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse
 
 from .config import Settings
 from .embeddings import build_embedder
 from .index import MemoryIndex
+from .ingest import ingest_source as run_ingest_source
+from .llm import build_llm_client
 from .models import VALID_MEMORY_TYPES, MemoryType, Visibility
 from .security import detect_secret, validate_memory_input
 from .skills_extension import SkillsExtension
 from .skills_loader import load_skills
+from .sleep_engine import approve_proposal, list_proposals, reject_proposal
 from .vault import MarkdownVault
 from .web_ui import EXPLORER_URI, build_memory_detail, load_explorer_html
 
 SERVER_INSTRUCTIONS = """\
-You are connected to the user's central Second Brain (Markdown + FTS5).
+You are connected to the user's central Second Brain (Markdown + FTS5 + Hybrid Semantic + Graph).
 1. At the start of a project task, call `get_project_context(project)` or `recall(query, project)`.
-2. Use `list_memories(project, memory_type)` to browse recent memories or all preferences.
-3. Call `read_memory(memory_id)` to inspect full details of relevant hits.
+2. Use `list_memories(project, memory_type, since, until)` to browse recent memories or all preferences.
+3. Call `read_memory(memory_id)` or `read_memories(memory_ids)` to inspect full details of relevant hits; use `timeline(...)` for chronological context and `traverse_graph(...)` for multi-hop connections.
 4. Keep every note short and atomic (10-30 lines). Never dump raw logs, full source files, or chat transcripts.
 5. Save important architectural decisions, non-obvious bugfixes, reusable patterns/specs/workflows (`pattern`), and user preferences with `remember(...)`.
    Use consistent lowercase English kebab-case `tags` alongside 5-8 bilingual `keywords` (in the user's language + English synonyms) so searches work seamlessly across languages.
-6. Use `update_memory(memory_id, ...)` to refine/append/reclassify an existing note, and `supersede_memory(old_id, ...)` when a new decision replaces an older one (avoid duplicates).
-7. Never store secrets, passwords, API keys, or tokens.
-8. For full playbooks, read MCP resources under `skill://second-brain/<name>/SKILL.md`.\
+6. Set `allow_cloud=False` for sensitive local-only notes (home server IPs, private job trackers) that local agents may read but cloud LLMs/embeddings must never see.
+7. Use `update_memory(memory_id, ...)` to refine/append/reclassify an existing note, `supersede_memory(old_id, ...)` when a decision changes, `merge_memories(...)` to consolidate duplicates, and `handoff_session(...)` when wrapping up a Git branch session.
+8. Never store secrets, passwords, API keys, or tokens.
+9. For full playbooks, read MCP resources under `skill://second-brain/<name>/SKILL.md`.\
 """
 
 
@@ -45,12 +52,20 @@ def _compact_dict(data: dict[str, Any]) -> dict[str, Any]:
 def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
     """Build and configure the MCPServer instance and its backing MemoryIndex."""
     vault = MarkdownVault(settings.vault_dir)
-    embedder = build_embedder(settings.embedding_provider, settings.embedding_model)
+    embedder = build_embedder(
+        settings.embedding_provider,
+        settings.embedding_model,
+        api_key=settings.gemini_api_key,
+        output_dimensionality=settings.embedding_dims,
+        ollama_base_url=settings.ollama_base_url,
+    )
+    llm = build_llm_client(settings)
     index = MemoryIndex(
         vault=vault,
         db_path=settings.db_path,
         min_score=settings.min_score,
         embedder=embedder,
+        llm=llm,
         sync_cooldown_sec=1.5,
     )
     index.sync_vault()
@@ -61,7 +76,7 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
     mcp = MCPServer(
         name="second-brain",
         instructions=SERVER_INSTRUCTIONS,
-        version="0.3.0",
+        version="0.4.0",
         extensions=[SkillsExtension(settings.skills_dir)],
     )
 
@@ -77,7 +92,7 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
     def get_project_context(
         project: Annotated[
             str,
-            Field(description="Exact project or repository name to load active context for (required)."),
+            Field(description="Project or repository name (case-insensitive) to load active context for (required)."),
         ],
         limit: Annotated[
             int,
@@ -94,7 +109,7 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
     ) -> dict[str, Any]:
         """Load an aggregate, character-budgeted bundle of active decisions, patterns, project summary, and global preferences for a project.
 
-        Use at the start of a project task instead of recall or list_memories; private and archived notes are excluded, and `omitted` reports trimmed items.
+        Use at the start of a project task instead of recall or list_memories; private, archived, and expired notes are excluded, and `omitted` reports trimmed items.
         """
         items = index.get_project_context(project=project, limit=max(1, min(limit, 30)))
         budget = max(500, min(budget_chars, 32000))
@@ -135,7 +150,7 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
         project: Annotated[
             str | None,
             Field(
-                description="Optional project scope; boosts matching project notes while still allowing global memories (null searches all)."
+                description="Optional case-insensitive project scope; boosts matching project notes while still allowing global memories (null searches all)."
             ),
         ] = None,
         memory_type: Annotated[
@@ -148,14 +163,30 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             list[str] | None,
             Field(description="Optional list of required tags; all specified tags must match (case/diacritic-insensitive)."),
         ] = None,
+        since: Annotated[
+            str | None,
+            Field(description="Optional ISO date/timestamp lower bound on updated_at (e.g. '2026-12-01')."),
+        ] = None,
+        until: Annotated[
+            str | None,
+            Field(description="Optional ISO date/timestamp upper bound on updated_at (e.g. '2026-12-31')."),
+        ] = None,
+        as_of: Annotated[
+            str | None,
+            Field(description="Optional bi-temporal point-in-time ISO date/timestamp to query memories valid at that historical time."),
+        ] = None,
+        deep: Annotated[
+            bool,
+            Field(description="Enable optional LLM bilingual query expansion and reranking for complex conceptual queries (default False)."),
+        ] = False,
         limit: Annotated[
             int,
             Field(description="Maximum ranked results to return (clamped 1-20, default 5)."),
         ] = 5,
     ) -> dict[str, Any]:
-        """Search active, non-private memories by keyword relevance using weighted BM25 ranking and 1-hop graph links.
+        """Search active, non-private memories using 4-way hybrid RRF (BM25 + optional semantic embeddings + graph + salience) and temporal filtering.
 
-        Use for topic/question lookup instead of list_memories (unfiltered chronological browse) or get_project_context (full project brief); returns summaries only, so follow with read_memory for full content.
+        Use for topic/question lookup instead of list_memories (unfiltered chronological browse) or get_project_context (full project brief); returns summaries only, so follow with read_memory or read_memories for full content.
         """
         if memory_type and memory_type not in VALID_MEMORY_TYPES:
             return {"error": f"Invalid memory_type '{memory_type}'. Valid: {', '.join(VALID_MEMORY_TYPES)}"}
@@ -164,6 +195,10 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             project=project,
             memory_type=memory_type,
             tags=tags,
+            since=since,
+            until=until,
+            as_of=as_of,
+            deep=deep,
             limit=max(1, min(limit, 20)),
         )
         return {
@@ -198,7 +233,7 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
     ) -> dict[str, Any]:
         """Read the full Markdown body and metadata of a single non-private memory by ID, with offset/max_chars pagination.
 
-        Use after recall, list_memories, or get_project_context to inspect full details; returns `found: false` for missing or private memories without modifying state.
+        Use after recall, list_memories, or get_project_context to inspect full details; returns `found: false` for missing or private memories without modifying vault files.
         """
         rec = index.read_memory(memory_id)
         if rec is None or rec.visibility == "private":
@@ -218,6 +253,11 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
                 "project": rec.project,
                 "status": rec.status,
                 "supersedes": rec.supersedes,
+                "allow_cloud": rec.allow_cloud,
+                "valid_from": rec.valid_from or None,
+                "valid_until": rec.valid_until or None,
+                "expires_at": rec.expires_at or None,
+                "access_count": rec.access_count,
                 "summary": rec.summary,
                 "tags": rec.tags,
                 "keywords": rec.keywords,
@@ -234,6 +274,108 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             mem_payload["next_offset"] = start + cap
             mem_payload["total_chars"] = len(full_body)
         return {"found": True, "memory": mem_payload}
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Read Memories (Batch)",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
+    def read_memories(
+        memory_ids: Annotated[
+            list[str],
+            Field(description="List of up to 20 non-private memory IDs to fetch together in a single round-trip."),
+        ],
+        max_chars_each: Annotated[
+            int,
+            Field(description="Maximum body characters per memory item (clamped 200-50000, default 4000)."),
+        ] = 4000,
+    ) -> dict[str, Any]:
+        """Batch-read multiple non-private memories in a single token-budgeted call for 3-layer progressive disclosure.
+
+        Use after recall or timeline when you need full details for 2+ related memories without issuing separate read_memory calls.
+        """
+        items = index.read_memories(memory_ids, max_chars_each=max_chars_each)
+        return {"count": len(items), "memories": items}
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Memory Timeline",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
+    def timeline(
+        anchor_id: Annotated[
+            str | None,
+            Field(description="Optional anchor memory ID to center the chronological window around (null uses current UTC time)."),
+        ] = None,
+        project: Annotated[
+            str | None,
+            Field(description="Optional case-insensitive project scope filter (inherits anchor project if omitted)."),
+        ] = None,
+        window_days: Annotated[
+            int,
+            Field(description="Number of days before and after the anchor timestamp to include (clamped 1-365, default 14)."),
+        ] = 14,
+        limit: Annotated[
+            int,
+            Field(description="Maximum chronological entries to return (clamped 1-50, default 20)."),
+        ] = 20,
+    ) -> dict[str, Any]:
+        """Inspect a chronological window of memories around an anchor memory or recent project activity (layer 2 of progressive disclosure).
+
+        Use between recall and read_memories to understand the sequence of decisions, bugfixes, and events over time.
+        """
+        return index.timeline(
+            anchor_id=anchor_id,
+            project=project,
+            window_days=window_days,
+            limit=limit,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Traverse Knowledge Graph",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
+    def traverse_graph(
+        memory_id: Annotated[
+            str,
+            Field(description="Starting root memory ID to expand outward from (non-private)."),
+        ],
+        depth: Annotated[
+            int,
+            Field(description="Maximum hop distance from the root memory (clamped 1-3, default 2)."),
+        ] = 2,
+        relation_types: Annotated[
+            list[str] | None,
+            Field(description="Optional list of relation types to follow (e.g. ['depends_on', 'fixes', 'part_of']); null follows all."),
+        ] = None,
+        include_inactive: Annotated[
+            bool,
+            Field(description="Include superseded or archived connected nodes in traversal (default False)."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Perform multi-hop (depth 1-3) BFS graph traversal starting from a memory ID with optional typed-edge filtering.
+
+        Use when investigating causal chains, dependency neighborhoods, or multi-hop relationships across linked memories.
+        """
+        return index.traverse_graph(
+            memory_id=memory_id,
+            depth=depth,
+            relation_types=relation_types,
+            include_inactive=include_inactive,
+        )
 
     @mcp.tool(
         annotations=ToolAnnotations(
@@ -293,6 +435,22 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             str,
             Field(description="'shared' (default, indexed for recall) or 'private' (isolated from shared recall, list, and UI)."),
         ] = "shared",
+        allow_cloud: Annotated[
+            bool,
+            Field(description="Allow this note to be sent to optional cloud embedding/LLM providers; set False for sensitive local-only notes (default True)."),
+        ] = True,
+        valid_from: Annotated[
+            str,
+            Field(description="Optional bi-temporal ISO date/timestamp when this fact became valid (default '')."),
+        ] = "",
+        valid_until: Annotated[
+            str,
+            Field(description="Optional bi-temporal ISO date/timestamp when this fact stopped being valid (default '')."),
+        ] = "",
+        expires_at: Annotated[
+            str,
+            Field(description="Optional ISO TTL expiration timestamp after which the note is hidden from active recall (default '')."),
+        ] = "",
         allow_duplicate: Annotated[
             bool,
             Field(description="Set True to save even if an active memory with the same normalized title exists (default False)."),
@@ -347,12 +505,17 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             relations=relations,
             source_refs=source_refs,
             visibility=vis,
+            allow_cloud=allow_cloud,
+            valid_from=valid_from,
+            valid_until=valid_until,
+            expires_at=expires_at,
         )
         return {
             "saved": True,
             "id": rec.id,
             "type": rec.memory_type,
             "project": rec.project,
+            "allow_cloud": rec.allow_cloud,
         }
 
     @mcp.tool(
@@ -367,18 +530,26 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
     def list_memories(
         project: Annotated[
             str | None,
-            Field(description="Optional project name filter (null lists across all projects and global notes)."),
+            Field(description="Optional case-insensitive project name filter (null lists across all projects and global notes)."),
         ] = None,
         memory_type: Annotated[
             str | None,
             Field(description="Optional type filter: decision, bugfix, pattern, preference, project, or note (null lists all types)."),
+        ] = None,
+        since: Annotated[
+            str | None,
+            Field(description="Optional ISO date/timestamp lower bound on updated_at (e.g. '2026-12-01')."),
+        ] = None,
+        until: Annotated[
+            str | None,
+            Field(description="Optional ISO date/timestamp upper bound on updated_at (e.g. '2026-12-31')."),
         ] = None,
         limit: Annotated[
             int,
             Field(description="Maximum recent active memories to return, ordered newest first (clamped 1-50, default 20)."),
         ] = 20,
     ) -> dict[str, Any]:
-        """List recent active, non-private memories sorted by last updated time, optionally filtered by project or memory_type.
+        """List recent active, non-private memories sorted by last updated time, optionally filtered by project, type, or date range.
 
         Use for browsing recent notes or enumerating preferences when you have no search query; use recall for keyword search or get_project_context for a project brief.
         """
@@ -387,6 +558,8 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
         items = index.list_memories(
             project=project,
             memory_type=memory_type,
+            since=since,
+            until=until,
             limit=max(1, min(limit, 50)),
         )
         return {
@@ -456,6 +629,22 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             list[str] | None,
             Field(description="Replacement provenance references (file paths, PRs, commits); null preserves existing refs."),
         ] = None,
+        allow_cloud: Annotated[
+            bool | None,
+            Field(description="Optional update to cloud LLM/embedding eligibility (False keeps note strictly local; null preserves existing)."),
+        ] = None,
+        valid_from: Annotated[
+            str | None,
+            Field(description="Optional replacement bi-temporal valid_from ISO timestamp (null preserves existing)."),
+        ] = None,
+        valid_until: Annotated[
+            str | None,
+            Field(description="Optional replacement bi-temporal valid_until ISO timestamp (null preserves existing)."),
+        ] = None,
+        expires_at: Annotated[
+            str | None,
+            Field(description="Optional replacement TTL expires_at ISO timestamp (null preserves existing)."),
+        ] = None,
     ) -> dict[str, Any]:
         """Update an existing non-private memory in-place on disk and re-index it.
 
@@ -467,7 +656,7 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
                 "error": f"Invalid memory_type '{memory_type}'. Valid: {', '.join(VALID_MEMORY_TYPES)}",
             }
 
-        existing = index.read_memory(memory_id)
+        existing = index.read_memory(memory_id, record_access=False)
         if existing is None or existing.visibility == "private":
             return {"updated": False, "error": f"Memory not found: {memory_id}"}
 
@@ -507,6 +696,10 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
                 links=links,
                 relations=relations,
                 source_refs=source_refs,
+                allow_cloud=allow_cloud,
+                valid_from=valid_from,
+                valid_until=valid_until,
+                expires_at=expires_at,
             )
         except ValueError as exc:
             return {"updated": False, "error": str(exc)}
@@ -557,7 +750,7 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
 
         Use instead of update_memory when a past architectural decision changes so history is preserved while recall surfaces only the new decision; fails if `old_id` is missing/private or contains secrets.
         """
-        existing = index.read_memory(old_id)
+        existing = index.read_memory(old_id, record_access=False)
         if existing is None or existing.visibility == "private":
             return {"saved": False, "error": f"Memory not found: {old_id}"}
 
@@ -597,6 +790,203 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
 
     @mcp.tool(
         annotations=ToolAnnotations(
+            title="Merge Memories",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
+    def merge_memories(
+        source_ids: Annotated[
+            list[str],
+            Field(description="List of 2 or more non-private memory IDs to consolidate into a single canonical memory."),
+        ],
+        title: Annotated[
+            str,
+            Field(description="Canonical title for the consolidated memory (max 500 chars)."),
+        ],
+        content: Annotated[
+            str,
+            Field(description="Consolidated atomic Markdown body combining the source memories (secrets are rejected)."),
+        ],
+        summary: Annotated[
+            str,
+            Field(description="Optional 1-2 sentence summary for the consolidated memory."),
+        ] = "",
+        project: Annotated[
+            str | None,
+            Field(description="Optional target project scope (inherits first source memory's project if null)."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Atomically merge 2+ overlapping or duplicate memories into one canonical memory, redirecting inbound links and archiving sources.
+
+        Use to act on `brain_health` duplicate findings or consolidation proposals without losing graph links or history.
+        """
+        size_err = validate_memory_input(title=title, content=content, summary=summary)
+        if size_err:
+            return {"merged": False, "error": size_err}
+        secret_kind = detect_secret(title, summary, content)
+        if secret_kind:
+            return {"merged": False, "error": f"Refused to merge: detected potential {secret_kind}."}
+        try:
+            return index.merge_memories(
+                source_ids=source_ids,
+                title=title,
+                content=content,
+                summary=summary,
+                project=project,
+            )
+        except ValueError as exc:
+            return {"merged": False, "error": str(exc)}
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Session Handoff (Branch-Aware)",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
+    def handoff_session(
+        project: Annotated[
+            str,
+            Field(description="Project or repository name for this branch handoff (required)."),
+        ],
+        branch: Annotated[
+            str,
+            Field(description="Active Git branch name (e.g. 'feat/hybrid-search' or 'main')."),
+        ],
+        summary: Annotated[
+            str,
+            Field(description="Concise 1-3 sentence summary of current progress and working state."),
+        ],
+        decisions: Annotated[
+            list[str] | None,
+            Field(description="Optional list of key decisions made during this session."),
+        ] = None,
+        blockers: Annotated[
+            list[str] | None,
+            Field(description="Optional list of active blockers or open questions."),
+        ] = None,
+        abandoned_paths: Annotated[
+            list[str] | None,
+            Field(description="Optional list of tried-and-abandoned approaches so the next session avoids repeating them."),
+        ] = None,
+        next_steps: Annotated[
+            list[str] | None,
+            Field(description="Optional ordered list of immediate next steps for resuming work."),
+        ] = None,
+        ttl_days: Annotated[
+            int,
+            Field(description="Auto-expiration TTL in days for this handoff note (clamped 1-180, default 30)."),
+        ] = 30,
+    ) -> dict[str, Any]:
+        """Save or update a Git branch-aware session handoff note (decisions, blockers, abandoned paths, next steps) with automatic TTL.
+
+        Use when wrapping up a coding session or switching devices so the next session resumes seamlessly without losing reasoning traces.
+        """
+        joined = " ".join([summary, *(decisions or []), *(blockers or []), *(abandoned_paths or []), *(next_steps or [])])
+        secret_kind = detect_secret(joined)
+        if secret_kind:
+            return {"saved": False, "error": f"Refused to save handoff: detected potential {secret_kind}."}
+        rec = index.handoff_session(
+            project=project,
+            branch=branch,
+            summary=summary,
+            decisions=decisions,
+            blockers=blockers,
+            abandoned_paths=abandoned_paths,
+            next_steps=next_steps,
+            ttl_days=max(1, min(ttl_days, 180)),
+        )
+        return {"saved": True, "id": rec.id, "project": rec.project, "expires_at": rec.expires_at}
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Ingest Raw Source (LLM Wiki)",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
+    def ingest_source(
+        source: Annotated[
+            str,
+            Field(description="Local file path (.md, .txt, .pdf, .png, .mp3) or http(s) URL to compile into atomic memories."),
+        ],
+        project: Annotated[
+            str | None,
+            Field(description="Optional target project scope for compiled memories (null saves as global)."),
+        ] = None,
+        store_raw: Annotated[
+            bool,
+            Field(description="Copy raw local source file into vault/.raw/ or BRAIN_RAW_DIR (default False)."),
+        ] = False,
+        dry_run: Annotated[
+            bool,
+            Field(description="Preview compiled atomic memories without writing them to the vault (default False)."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Compile a raw file or URL into 1-3 atomic Markdown memories with tags, bilingual keywords, provenance, and graph links.
+
+        Implements the Karpathy LLM Wiki ingest pattern using the configured LLM provider (or deterministic fallback when zero-API-key).
+        """
+        raw_dir = Path(settings.raw_dir).expanduser().resolve() if settings.raw_dir else None
+        try:
+            return run_ingest_source(
+                index,
+                llm,
+                source=source,
+                project=project,
+                store_raw=store_raw,
+                raw_dir=raw_dir,
+                dry_run=dry_run,
+            )
+        except Exception as exc:
+            return {"compiled_count": 0, "error": str(exc)}
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Manage Sleep Proposals",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
+    def manage_proposals(
+        action: Annotated[
+            str,
+            Field(description="Action to perform on Sleep-Time Compute proposals: 'list', 'approve', or 'reject'."),
+        ] = "list",
+        proposal_id: Annotated[
+            str | None,
+            Field(description="Proposal ID (e.g. 'prop-link-...') required when action is 'approve' or 'reject'."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """List, approve, or reject human-in-the-loop consolidation proposals generated by `brain sleep` or `brain harvest-git`.
+
+        Ensures automated background consolidation never overwrites vault notes without explicit user or agent approval.
+        """
+        act = action.strip().lower()
+        if act == "list":
+            items = list_proposals(index.vault.vault_dir, status="pending")
+            return {"count": len(items), "proposals": items}
+        if act == "approve":
+            if not proposal_id:
+                return {"applied": False, "error": "proposal_id is required for approve."}
+            return approve_proposal(index, proposal_id.strip())
+        if act == "reject":
+            if not proposal_id:
+                return {"rejected": False, "error": "proposal_id is required for reject."}
+            return reject_proposal(index.vault.vault_dir, proposal_id.strip())
+        return {"error": f"Invalid action '{action}'. Supported: list, approve, reject."}
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
             title="Forget (Archive) Memory",
             read_only_hint=False,
             destructive_hint=False,
@@ -618,7 +1008,7 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
 
         The Markdown file stays on disk (never hard-deleted); use supersede_memory instead when replacing an outdated decision with a new one.
         """
-        existing = index.read_memory(memory_id)
+        existing = index.read_memory(memory_id, record_access=False)
         if existing is None or existing.visibility == "private":
             return {"archived": False, "error": f"Memory not found: {memory_id}"}
         try:
@@ -646,7 +1036,7 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
 
         Idempotent on already-active memories; use forget_memory to archive again or supersede_memory to replace with a newer note. Returns `restored: false` for missing or private IDs.
         """
-        existing = index.read_memory(memory_id)
+        existing = index.read_memory(memory_id, record_access=False)
         if existing is None or existing.visibility == "private":
             return {"restored": False, "error": f"Memory not found: {memory_id}"}
         try:
@@ -857,6 +1247,44 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
             return f"Memory '{memory_id}' not found."
         return f"# {rec.title}\n\n{rec.body}"
 
+    @mcp.resource(
+        "brain://projects",
+        name="brain-projects",
+        description="List all projects and active memory counts in the Second Brain vault",
+        mime_type="application/json",
+    )
+    def read_projects_resource() -> str:
+        return json.dumps(index.list_projects(), indent=2, ensure_ascii=False)
+
+    @mcp.resource(
+        "brain://preferences",
+        name="brain-preferences",
+        description="List all active global and project user preferences",
+        mime_type="application/json",
+    )
+    def read_preferences_resource() -> str:
+        prefs = index.list_memories(memory_type="preference", limit=50)
+        return json.dumps([asdict(p) for p in prefs], indent=2, ensure_ascii=False)
+
+    @mcp.resource(
+        "brain://project/{project}/context",
+        name="brain-project-context",
+        description="Load active project context summaries and global preferences for a given project",
+        mime_type="application/json",
+    )
+    def read_project_context_resource(project: str) -> str:
+        items = index.get_project_context(project=project, limit=20)
+        return json.dumps([asdict(i) for i in items], indent=2, ensure_ascii=False)
+
+    @mcp.resource(
+        "brain://proposals",
+        name="brain-proposals",
+        description="List pending Sleep-Time Compute consolidation proposals awaiting approval",
+        mime_type="application/json",
+    )
+    def read_proposals_resource() -> str:
+        return json.dumps(list_proposals(index.vault.vault_dir, status="pending"), indent=2, ensure_ascii=False)
+
     for prompt_name in ("memory-workflow", "session-distill"):
         if prompt_name in skills_by_name:
             skill_doc = skills_by_name[prompt_name]
@@ -874,13 +1302,46 @@ def create_mcp_server(settings: Settings) -> tuple[MCPServer, MemoryIndex]:
     return mcp, index
 
 
+async def _read_body_json(receive: Any) -> dict[str, Any]:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        event = await receive()
+        body = event.get("body", b"")
+        if body:
+            total += len(body)
+            if total > 15_000_000:
+                raise ValueError("Request body too large (max 15 MB).")
+            chunks.append(body)
+        if not event.get("more_body", False):
+            break
+    raw = b"".join(chunks).decode("utf-8").strip()
+    if not raw:
+        return {}
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected JSON object body.")
+    return parsed
+
+
 class BearerHealthASGI:
-    """ASGI wrapper adding unauthenticated /health and Bearer token auth for /mcp."""
+    """ASGI wrapper adding /health, Bearer/Tailscale auth, lightweight REST API, and Explorer UI."""
 
     def __init__(self, inner_app: Any, settings: Settings, index: MemoryIndex) -> None:
         self.inner_app = inner_app
         self.settings = settings
         self.index = index
+        self.llm = build_llm_client(settings)
+
+    def _is_authorized(self, scope: dict[str, Any]) -> bool:
+        if not self.settings.auth_token:
+            return True
+        headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        if self.settings.trust_tailscale_header and headers.get(b"x-tailscale-user", b"").strip():
+            return True
+        auth_raw = headers.get(b"authorization", b"").decode("latin-1").strip()
+        expected = f"Bearer {self.settings.auth_token}"
+        return hmac.compare_digest(auth_raw, expected)
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -897,25 +1358,162 @@ class BearerHealthASGI:
                 {
                     "status": "ok",
                     "service": "second-brain-mcp",
+                    "version": "0.4.0",
                     "memories": st["active"],
                     "total_memories": st["total"],
                     "skills": skills_count,
                     "embedding_provider": self.settings.embedding_provider,
+                    "llm_provider": self.settings.llm_provider,
                 }
             )
             await resp(scope, receive, send)
             return
 
-        if self.settings.auth_token:
-            headers = {k.lower(): v for k, v in scope.get("headers", [])}
-            auth_raw = headers.get(b"authorization", b"").decode("latin-1").strip()
-            expected = f"Bearer {self.settings.auth_token}"
-            if not hmac.compare_digest(auth_raw, expected):
-                resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
-                await resp(scope, receive, send)
-                return
+        if not self._is_authorized(scope):
+            resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
+            await resp(scope, receive, send)
+            return
+
+        # Explorer UI root (for remote https://brain.home over Tailscale)
+        if path == "/" and method == "GET":
+            await HTMLResponse(load_explorer_html())(scope, receive, send)
+            return
+
+        # Lightweight REST API (Hermes Agent, iOS Shortcuts, home-files, Explorer UI)
+        if path.startswith("/api/"):
+            resp = await self._handle_rest(path, method, scope, receive)
+            await resp(scope, receive, send)
+            return
 
         await self.inner_app(scope, receive, send)
+
+    async def _handle_rest(
+        self,
+        path: str,
+        method: str,
+        scope: dict[str, Any],
+        receive: Any,
+    ) -> JSONResponse:
+        qs = parse_qs(scope.get("query_string", b"").decode("utf-8"))
+
+        def qget(name: str, default: str = "") -> str:
+            vals = qs.get(name)
+            return vals[0].strip() if vals else default
+
+        if path == "/api/health" and method == "GET":
+            return JSONResponse(self.index.brain_health())
+
+        if path == "/api/graph" and method == "GET":
+            project = qget("project") or None
+            include_inactive = qget("include_inactive").lower() in ("1", "true", "yes")
+            query = qget("query")
+            payload = self.index.get_graph(project=project, include_inactive=include_inactive)
+            if query:
+                hits = self.index.recall(query=query, project=project, include_superseded=include_inactive, limit=50)
+                payload["matched_ids"] = [h.id for h in hits]
+            return JSONResponse(payload)
+
+        if path == "/api/recall" and method == "GET":
+            query = qget("q") or qget("query")
+            if not query:
+                return JSONResponse({"error": "Missing query parameter 'q'."}, status_code=400)
+            limit = max(1, min(int(qget("limit", "5") or "5"), 20))
+            hits = self.index.recall(
+                query=query,
+                project=qget("project") or None,
+                memory_type=qget("memory_type") or None,
+                since=qget("since") or None,
+                until=qget("until") or None,
+                as_of=qget("as_of") or None,
+                deep=qget("deep").lower() in ("1", "true", "yes"),
+                limit=limit,
+            )
+            return JSONResponse(
+                {
+                    "query": query,
+                    "count": len(hits),
+                    "results": [_compact_dict(asdict(h)) for h in hits],
+                }
+            )
+
+        if path == "/api/remember" and method == "POST":
+            try:
+                body = await _read_body_json(receive)
+            except Exception as exc:
+                return JSONResponse({"saved": False, "error": str(exc)}, status_code=400)
+            title = str(body.get("title") or "").strip()
+            content = str(body.get("content") or "").strip()
+            summary = str(body.get("summary") or "").strip()
+            if not title or not content:
+                return JSONResponse({"saved": False, "error": "title and content are required."}, status_code=400)
+            size_err = validate_memory_input(title=title, content=content, summary=summary)
+            if size_err:
+                return JSONResponse({"saved": False, "error": size_err}, status_code=400)
+            secret_kind = detect_secret(title, summary, content)
+            if secret_kind:
+                return JSONResponse({"saved": False, "error": f"Secret rejected ({secret_kind})."}, status_code=400)
+            raw_type = str(body.get("memory_type") or "note").strip().lower()
+            mtype: MemoryType = raw_type if raw_type in VALID_MEMORY_TYPES else "note"  # type: ignore[assignment]
+            rec = self.index.remember(
+                title=title,
+                content=content,
+                memory_type=mtype,
+                summary=summary,
+                project=body.get("project"),
+                tags=body.get("tags"),
+                keywords=body.get("keywords"),
+                links=body.get("links"),
+                relations=body.get("relations"),
+                source_refs=body.get("source_refs"),
+                allow_cloud=bool(body.get("allow_cloud", True)),
+            )
+            return JSONResponse({"saved": True, "id": rec.id, "type": rec.memory_type}, status_code=201)
+
+        if path == "/api/capture" and method == "POST":
+            try:
+                body = await _read_body_json(receive)
+            except Exception as exc:
+                return JSONResponse({"captured": False, "error": str(exc)}, status_code=400)
+            raw_text = str(body.get("text") or "").strip()
+            b64_data = str(body.get("base64_data") or "").strip()
+            mime_type = str(body.get("mime_type") or "").strip()
+            raw_bytes = base64.b64decode(b64_data) if (b64_data and mime_type) else None
+            if not raw_text and raw_bytes is None:
+                return JSONResponse({"captured": False, "error": "Provide 'text' or 'base64_data'+'mime_type'."}, status_code=400)
+            res = run_ingest_source(
+                self.index,
+                self.llm,
+                source=str(body.get("source") or "mobile-capture"),
+                raw_text=raw_text,
+                raw_bytes=raw_bytes,
+                mime_type=mime_type,
+                project=body.get("project"),
+                allow_cloud=bool(body.get("allow_cloud", True)),
+            )
+            return JSONResponse({"captured": True, **res}, status_code=201)
+
+        if path.startswith("/api/memory/") and method == "GET":
+            memory_id = path[len("/api/memory/") :].strip("/")
+            detail = build_memory_detail(self.index, memory_id)
+            if detail is None:
+                return JSONResponse({"error": "Memory not found"}, status_code=404)
+            return JSONResponse(detail)
+
+        if path == "/api/proposals" and method == "GET":
+            items = list_proposals(self.index.vault.vault_dir, status="pending")
+            return JSONResponse({"count": len(items), "proposals": items})
+
+        if path.startswith("/api/proposals/") and path.endswith("/approve") and method == "POST":
+            prop_id = path[len("/api/proposals/") : -len("/approve")].strip("/")
+            res = approve_proposal(self.index, prop_id)
+            return JSONResponse(res, status_code=200 if res.get("applied") else 400)
+
+        if path.startswith("/api/proposals/") and path.endswith("/reject") and method == "POST":
+            prop_id = path[len("/api/proposals/") : -len("/reject")].strip("/")
+            res = reject_proposal(self.index.vault.vault_dir, prop_id)
+            return JSONResponse(res, status_code=200 if res.get("rejected") else 404)
+
+        return JSONResponse({"error": f"Unknown REST route: {method} {path}"}, status_code=404)
 
 
 def create_asgi_app(settings: Settings) -> tuple[BearerHealthASGI, MCPServer, MemoryIndex]:

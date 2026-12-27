@@ -408,9 +408,21 @@ async function boot(): Promise<void> {
       ? `<button id="attach-btn" class="btn btn-default" style="margin-bottom:12px">Attach to Chat</button>`
       : "";
 
+    const actionBtns = !bridge.isMcpApp
+      ? detail.status === "active"
+        ? `<button id="archive-btn" class="btn btn-outline" style="margin-bottom:12px;font-size:11px">Archive</button>`
+        : `<button id="restore-btn" class="btn btn-outline" style="margin-bottom:12px;font-size:11px">Restore</button>`
+      : "";
+
     const tagsHtml =
       detail.tags.length > 0
         ? `<div class="tags-row">${detail.tags.map((t) => `<span class="tag-token">#${esc(t)}</span>`).join("")}</div>`
+        : "";
+
+    const refsHtml =
+      detail.source_refs && detail.source_refs.length > 0
+        ? `<div class="section-label">Source Refs (${detail.source_refs.length})</div>
+           <div class="tags-row">${detail.source_refs.map((s) => `<span class="tag-token">${esc(s)}</span>`).join("")}</div>`
         : "";
 
     const relatedHtml =
@@ -421,6 +433,7 @@ async function boot(): Promise<void> {
                (r) => `<button class="conn-btn" data-jump-id="${esc(r.id)}">
                  <span class="conn-icon">${ICONS.link}</span>
                  <span class="conn-title">${esc(r.title)}</span>
+                 ${r.relation_type && r.relation_type !== "link" ? `<span class="badge badge-outline" style="font-size:10px;margin-right:4px">${esc(r.relation_type)}</span>` : ""}
                  <span class="conn-chevron">${ICONS.chevronRight}</span>
                </button>`,
              )
@@ -428,19 +441,37 @@ async function boot(): Promise<void> {
         : "";
 
     drawerBody.innerHTML = `
-      ${attachBtn}
+      ${attachBtn}${actionBtns}
       <div class="meta-row">
         <span class="badge badge-secondary">${esc(detail.memory_type)}</span>
         <span class="badge badge-outline">${esc(detail.project ?? "global")}</span>
         <span class="badge badge-outline">${esc(detail.status)}</span>
+        ${detail.allow_cloud === false ? `<span class="badge badge-outline">local-only</span>` : ""}
+        ${typeof detail.access_count === "number" && detail.access_count > 0 ? `<span class="badge badge-outline">${detail.access_count} reads</span>` : ""}
         ${detail.updated_at ? `<span class="badge badge-outline">${esc(formatDate(detail.updated_at))}</span>` : ""}
       </div>
       ${tagsHtml}
       ${detail.summary ? `<div class="summary-card">${esc(detail.summary)}</div>` : ""}
+      ${refsHtml}
       ${relatedHtml}
       <div class="section-label">Content</div>
       <div class="md-content">${renderSafeMarkdown(detail.body || "")}</div>
     `;
+
+    const archiveEl = document.getElementById("archive-btn") as HTMLButtonElement | null;
+    archiveEl?.addEventListener("click", async () => {
+      if (bridge.archiveMemory && (await bridge.archiveMemory(detail.id))) {
+        closeDrawer();
+        void reloadGraph(false);
+      }
+    });
+    const restoreEl = document.getElementById("restore-btn") as HTMLButtonElement | null;
+    restoreEl?.addEventListener("click", async () => {
+      if (bridge.restoreMemory && (await bridge.restoreMemory(detail.id))) {
+        void reloadGraph(false);
+        void selectMemory(detail.id);
+      }
+    });
 
     drawer.classList.remove("hidden");
     updateBackdrop();

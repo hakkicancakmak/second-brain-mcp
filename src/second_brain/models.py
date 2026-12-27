@@ -51,6 +51,10 @@ class MemoryRecord:
     status: MemoryStatus = "active"
     supersedes: str | None = None
     visibility: Visibility = "shared"
+    allow_cloud: bool = True
+    valid_from: str = ""
+    valid_until: str = ""
+    expires_at: str = ""
     tags: list[str] = field(default_factory=list)
     keywords: list[str] = field(default_factory=list)
     links: list[str] = field(default_factory=list)
@@ -60,6 +64,8 @@ class MemoryRecord:
     updated_at: str = ""
     file_path: str = ""
     content_hash: str = ""
+    access_count: int = 0
+    last_accessed_at: str = ""
 
 
 @dataclass
@@ -106,15 +112,18 @@ class SkillDocument:
 
 
 class Embedder(Protocol):
-    """Protocol for future embedding providers (Gemini, local ONNX, etc.)."""
+    """Protocol for pluggable embedding providers (Gemini, local ONNX, Ollama, etc.)."""
 
     def embed_text(self, text: str) -> list[float]:
-        """Return dense embedding vector for text."""
+        """Return dense embedding vector for document text."""
         ...
 
 
 class NullEmbedder:
     """Default no-op embedder when running in pure FTS5 + graph mode."""
+
+    model_name: str = "none"
+    is_cloud: bool = False
 
     def embed_text(self, text: str) -> list[float]:
         return []

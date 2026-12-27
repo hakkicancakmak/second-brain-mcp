@@ -9,7 +9,7 @@
 
 A **cross-IDE, Markdown-first, zero-API-key** persistent memory server for AI coding agents — built on the **Model Context Protocol (MCP)** and **SQLite FTS5**, with **multilingual Unicode + CJK search optimization**.
 
-Works out of the box with **Google Antigravity**, **VS Code (1.149+ Copilot Harness)**, **OpenCode**, and any MCP-compatible client on **Windows, macOS, and Linux**.
+Works out of the box with **Google Antigravity**, **VS Code (1.149+ Copilot Harness)**, **Claude Code**, **Cursor**, **OpenCode**, **Windsurf**, **Zed**, and any MCP-compatible client on **Windows, macOS, and Linux**.
 
 > [!NOTE]
 > **Current Scope & Language Support:** At this stage, Second Brain MCP is designed primarily for **local personal computer use (`stdio` mode)** with zero open network ports. Its retrieval engine supports **multilingual search out of the box** — Unicode NFKD folding for European & Turkish scripts (`İ/ı`, `ß`, `é`, `ñ`, `ø`, `ł`), full support for Cyrillic, Arabic, Greek, Hebrew, and Korean, plus built-in zero-dependency **CJK (Chinese/Japanese) segmentation** — all in ~1 ms with zero embeddings. Remote HTTP mode is optional and intended only for private VPNs or TLS-protected proxies (see [Security](#security)).
@@ -79,9 +79,10 @@ If you are an AI coding agent setting this up for a user, follow these steps exa
    ```bash
    brain doctor --smoke   # or `uv run brain doctor --smoke` for source installs
    ```
-3. **Auto-connect installed IDEs (MCP + always-on global rules):**
+3. **Auto-connect installed IDEs (MCP + always-on global rules + optional lifecycle hooks):**
    ```bash
-   brain connect          # auto-detects installed IDEs (--ides all to configure all 3)
+   brain connect            # auto-detects installed IDEs (--ides all for all 7 IDEs)
+   brain connect --hooks    # also installs SessionStart / PreCompact / Stop lifecycle hooks
    ```
 4. **Finish & remind the user:**
    - Tell the user to open a **new session** in Antigravity / OpenCode, or reload VS Code and use **Agent** mode.
@@ -90,11 +91,12 @@ If you are an AI coding agent setting this up for a user, follow these steps exa
 
 ## Why Second Brain MCP?
 
-- **One Memory Across All IDEs:** Switch between Antigravity, VS Code, and OpenCode without losing architectural decisions, bugfixes, patterns, or personal preferences.
+- **One Memory Across All IDEs:** Switch between Antigravity, VS Code, Claude Code, Cursor, OpenCode, Windsurf, and Zed without losing architectural decisions, bugfixes, patterns, or personal preferences.
 - **Markdown as Truth (Obsidian-Compatible):** Every memory is a plain `.md` file with YAML frontmatter under `vault/`. You own your data forever; `data/brain.db` is a derived index that rebuilds anytime via `brain reindex`.
-- **Fast, Local, Zero-Embedding Search:** Weighted SQLite FTS5 BM25 (`title > tags & keywords > summary > body`), multilingual Unicode + CJK normalization (`İ/ı`, `ß`, `é`, `ø`, Cyrillic, Arabic, Korean, Chinese/Japanese), multilingual keyword matching, `[[wikilink]]` 1-hop graph expansion, project scoping, `supersedes` chains, and abstention filtering (~1 ms on 500 notes).
-- **Automatic IDE Behavior:** `brain connect` installs both the MCP server entry and **always-on global rules** so agents automatically recall and remember without needing `@second-brain` in every prompt.
-- **Optional Self-Hosting (Raspberry Pi / Docker):** Run locally via `stdio` with zero background daemons, or deploy remotely via Streamable HTTP + Bearer auth + Tailscale.
+- **Fast Zero-API Core + Optional 4-Way Hybrid Semantic Search:** Weighted SQLite FTS5 BM25 + multilingual Unicode & CJK normalization runs in ~5 ms with zero API keys; optionally add **Gemini (`gemini-embedding-001` / `gemini-embedding-2`)**, **local ONNX**, or **Ollama** embeddings for 4-way RRF + optional LLM deep rerank (`recall(..., deep=True)`).
+- **Automatic IDE Behavior & Lifecycle Hooks:** `brain connect --hooks` installs MCP entries, always-on rules, and native lifecycle hooks (**Antigravity `hooks.json`**, **Claude Code**, **Cursor**) to auto-inject project context at session start.
+- **Living Second Brain (Optional AI Layer):** Nightly **Sleep-Time Compute** (`brain sleep`) generates human-in-the-loop merge/link/contradiction/synthesis proposals under `vault/.proposals/`; **Karpathy LLM Wiki** (`brain ingest`) compiles PDFs, images, audio, and URLs into atomic notes; `allow_cloud: false` keeps sensitive notes strictly local.
+- **Optional Self-Hosting (Raspberry Pi / Docker):** Run locally via `stdio` with zero background daemons, or deploy remotely via Streamable HTTP + lightweight REST API (`/api/recall`, `/api/remember`, `/api/capture`) + Bearer / Tailscale auth.
 
 ---
 
@@ -126,14 +128,16 @@ uv run brain connect             # configure detected IDEs
 
 The server speaks standard **MCP (JSON-RPC 2.0)** over **`stdio`** and **`Streamable HTTP` (`/mcp`)**, and also implements **SEP-2640 (`io.modelcontextprotocol/skills` — Skills over MCP)** alongside standard MCP `Resources` and `Prompts`.
 
-| IDE / Client | Transport | SEP-2640 (`skills/list`) | Config File | Always-On Rule File |
+| IDE / Client | Transport | SEP-2640 (`skills/list`) | Config File | Always-On Rule / Lifecycle Hooks |
 | :--- | :--- | :---: | :--- | :--- |
+| **Google Antigravity** | `stdio` / HTTP | Via `Resources` + `brain connect` | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/GEMINI.md` + **`~/.gemini/config/hooks.json`** (`SessionStart`) |
 | **VS Code (1.147+ / 1.149+)** | `stdio` / HTTP | **Native** | `~/.copilot/mcp-config.json` | `~/.copilot/copilot-instructions.md` |
-| **Claude / Claude Code** | `stdio` / HTTP | **Native** | `~/.claude.json` (`brain connect`) | `~/.claude/CLAUDE.md` |
-| **Google Antigravity** | `stdio` / HTTP | Via `Resources` + `brain connect` | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/GEMINI.md` |
+| **Claude / Claude Code** | `stdio` / HTTP | **Native** | `~/.claude.json` (`brain connect`) | `~/.claude/CLAUDE.md` + **`~/.claude/settings.json`** (`SessionStart`, `PreCompact`, `Stop`) |
+| **Cursor** | `stdio` / HTTP | Via `Resources` + `brain connect` | `~/.cursor/mcp.json` | `~/.cursor/rules/second-brain.mdc` + **`~/.cursor/hooks.json`** |
 | **OpenCode** | `local` / remote | Via `Resources` + `brain connect` | `~/.config/opencode/opencode.json` | `~/.config/opencode/AGENTS.md` |
-| **Cursor** | `stdio` / HTTP | Via `Resources` + `brain connect` | `~/.cursor/mcp.json` | `~/.cursor/rules/second-brain.mdc` |
-| **Windsurf, JetBrains, Zed, Cline, Roo Code** | `brain serve --stdio` or `/mcp` | Via `Resources` + `Prompts` | See [clients/](clients/) | — |
+| **Windsurf** | `stdio` / HTTP | Via `Resources` + `Prompts` | `~/.codeium/windsurf/mcp_config.json` | `brain connect --ides windsurf` |
+| **Zed** | `stdio` / HTTP | Via `Resources` + `Prompts` | `~/.config/zed/settings.json` | `brain connect --ides zed` |
+| **JetBrains, Cline, Roo Code** | `brain serve --stdio` or `/mcp` | Via `Resources` + `Prompts` | See [clients/](clients/) | — |
 
 > **Why both?** Clients with native **SEP-2640** support automatically discover server-hosted skills (`skills/list`, `skills/get`, `resources/read`), while all other MCP clients get the exact same workflows via `brain connect`'s always-on rules and standard MCP `Resources`.
 
@@ -143,17 +147,36 @@ The server speaks standard **MCP (JSON-RPC 2.0)** over **`stdio`** and **`Stream
 
 | Tool | Purpose |
 | :--- | :--- |
-| `get_project_context` | Load active decisions, patterns, project summary, and global preferences for a project |
-| `recall` | Search memories with weighted BM25, multilingual Unicode + CJK normalization, optional `[semantic]` RRF hybrid fusion, `source_refs`, and 1-hop links |
-| `list_memories` | Browse recent active memories filtered by project or type |
-| `read_memory` | Read the full Markdown content and metadata (including typed `relations` and `source_refs`) |
-| `remember` | Save a new `decision`, `bugfix`, `pattern`, `preference`, `project`, or `note` with optional typed `relations` & `source_refs` |
-| `update_memory` | Update an existing memory in-place (or append notes/keywords/relations/source_refs) |
-| `supersede_memory` | Replace an outdated decision with a new one while linking history |
+| `get_project_context` | Load active decisions, patterns, project summary, and global preferences for a project (case-insensitive) |
+| `recall` | 4-way hybrid RRF (BM25 + optional Gemini/ONNX/Ollama semantic + 1-hop graph + salience), temporal (`since`/`until`/`as_of`), and optional `deep=True` LLM expansion + rerank |
+| `list_memories` | Browse recent active memories filtered by project, type, or date range (`since`/`until`) |
+| `read_memory` | Read full Markdown content and metadata (including `relations`, `source_refs`, `allow_cloud`, access telemetry) with pagination |
+| `read_memories` | Batch-read up to 20 memories in one token-budgeted call (3-layer progressive disclosure) |
+| `timeline` | Chronological memory window around an anchor memory or project |
+| `traverse_graph` | Multi-hop (`depth=1..3`) BFS graph traversal with optional `relation_types` filtering |
+| `remember` | Save a new atomic memory with optional `relations`, `source_refs`, `allow_cloud`, bi-temporal `valid_from`/`valid_until`, and `expires_at` TTL |
+| `update_memory` | Update an existing memory in-place (content/append, metadata, temporal fields, `allow_cloud`) |
+| `supersede_memory` | Replace an outdated decision with a linked successor while closing `valid_until` on the old decision |
+| `merge_memories` | Atomically consolidate 2+ overlapping memories, redirecting inbound links and archiving sources |
+| `handoff_session` | Branch-aware coding session handoff (decisions, blockers, abandoned paths, next steps) with automatic TTL |
+| `ingest_source` | Karpathy LLM Wiki compiler: distill files (PDF/image/audio/md) or URLs into atomic memories |
+| `manage_proposals` | List, approve, or reject human-in-the-loop proposals generated by `brain sleep` or `brain harvest-git` |
 | `forget_memory` | Safely archive a memory (`status: archived`) without deleting the file |
 | `restore_memory` | Restore an `archived` or `superseded` memory back to `active` |
-| `brain_health` | Audit vault counts, missing summaries, untagged notes, broken links, orphan IDs, and potential duplicates |
+| `brain_health` | Audit vault counts, cloud-protected notes, missing summaries, untagged notes, broken links, orphan IDs, and duplicates |
 | `open_brain_ui` | Open the interactive **Second Brain Explorer** graph & note UI (MCP App `ui://`) |
+
+### MCP Resources
+
+| Resource URI | Purpose |
+| :--- | :--- |
+| `brain://projects` | JSON list of all projects and active memory counts |
+| `brain://preferences` | JSON list of active global and project preferences |
+| `brain://project/{project}/context` | Active context summaries + global preferences for `{project}` |
+| `brain://proposals` | Pending Sleep-Time Compute / Git Harvest proposals awaiting review |
+| `brain://memory/{memory_id}` | Read a specific non-private Markdown memory by ID |
+| `skill://second-brain/{skill_name}/SKILL.md` | Dynamic live-reloaded playbooks from `skills/` |
+| `ui://second-brain/explorer.html` | Interactive MCP App Explorer UI bundle |
 
 ---
 
@@ -161,12 +184,12 @@ The server speaks standard **MCP (JSON-RPC 2.0)** over **`stdio`** and **`Stream
 
 ![Second Brain Explorer UI Demo](docs/assets/explorer-demo.gif)
 
-Explore your memories, `[[wikilink]]` connections, and `supersedes` chains visually without leaving your workflow:
+Explore your memories, typed `relations` (`part_of`, `depends_on`, `fixes`, `contradicts`, `supersedes`), `source_refs`, and `allow_cloud` badges visually without leaving your workflow:
 
-- **Inside MCP App-capable IDEs (e.g., Antigravity):** Open **Second Brain** from the side-pane **`+`** menu, the left sidebar, or ask your agent to call `open_brain_ui`. Includes one-click **Attach to Chat** (`updateModelContext`) and automatic dark/light theme matching.
+- **Inside MCP App-capable IDEs (e.g., Antigravity):** Open **Second Brain** from the side-pane **`+`** menu, the left sidebar, or ask your agent to call `open_brain_ui`. Includes one-click **Attach to Chat** (`updateModelContext`), typed edge labels, and automatic dark/light theme matching.
 - **In any browser (all IDEs):** Run:
   ```bash
-  brain ui   # opens http://127.0.0.1:8765 (loopback-only)
+  brain ui   # opens http://127.0.0.1:8765 (loopback-only; includes quick Archive/Restore)
   ```
 - **Zero Node.js required:** Ships as a self-contained single-file HTML bundle inside the Python package. Private notes (`visibility: private`) are strictly excluded.
 
@@ -179,19 +202,46 @@ Run any command with `uv run brain <command>` (or `.venv/bin/brain` / `.venv\Scr
 | Command | Flags / Options | Description |
 | :--- | :--- | :--- |
 | `brain serve` | `--stdio`, `--host`, `--port` | Start the MCP server (`stdio` for local IDEs, or Streamable HTTP `/mcp` for remote) |
-| `brain connect` | `--mode {stdio,http}`, `--url`, `--token`, `--ides {auto,all,...}`, `--vault-dir PATH`, `--dry-run`, `--no-rules`, `--no-skills` | Connect detected IDEs with MCP entries and always-on rules |
-| `brain doctor` | `--smoke` | Check vault, SQLite FTS5, hygiene, skills, and optionally run an isolated end-to-end stdio MCP test |
-| `brain reindex` | — | Rebuild/sync the SQLite FTS5 index from `vault/` Markdown files |
-| `brain search <query>` | `--project`, `--limit` | Test a `recall` query directly from the terminal |
+| `brain connect` | `--mode {stdio,http}`, `--url`, `--token`, `--ides {auto,all,...}`, `--hooks`, `--vault-dir PATH`, `--dry-run`, `--no-rules`, `--no-skills` | Connect IDEs (Antigravity, VS Code, OpenCode, Claude Code, Cursor, Windsurf, Zed) + optional lifecycle hooks |
+| `brain hook` | `session-start`, `pre-compact`, `stop`, `--format {text,antigravity}`, `--project`, `--vault-dir`, `--db-path` | Fast IDE lifecycle hook handler (`text` for Claude Code/Cursor, strict protojson `injectSteps` for Antigravity) |
+| `brain sleep` | `--mode {flash,smart,batch}`, `--provider`, `--project`, `--dry-run`, `--notify` | Sleep-Time Compute consolidation (duplicates, contradictions, missing links, syntheses) into `vault/.proposals/` |
+| `brain proposals` | `list`, `approve <id>`, `reject <id>` | Review and atomically apply or reject Sleep-Time Compute & Git Harvest proposals |
+| `brain ingest` | `<file-or-url>`, `--project`, `--store-raw`, `--local-only`, `--dry-run` | Compile PDFs, images, audio, Markdown, or URLs into atomic memories (Karpathy LLM Wiki) |
+| `brain harvest-git` | `[repo]`, `--since`, `--project`, `--apply` | Extract architectural decisions & bugfixes from Git commit history |
+| `brain doctor` | `--smoke` | Check vault, SQLite FTS5, WAL size, hygiene, pending proposals, skills, and stdio smoke test |
+| `brain reindex` | — | Rebuild/sync SQLite FTS5 + embedding index and truncate WAL |
+| `brain search <query>` | `--project`, `--since`, `--until`, `--as-of`, `--deep`, `--limit` | Test a `recall` query directly from the terminal |
 | `brain backup` | `--init [REMOTE_URL]`, `--no-push` | Commit and push `vault/` Markdown notes to any private Git repo |
 | `brain sync` | `--no-pull`, `--no-push` | Two-way Git sync (`commit` → `pull --rebase` → `push` → `reindex`) across multiple devices |
 | `brain prune` | `--older-than N`, `--apply` | Move old `archived`/`superseded` notes to `vault/.archive/` (dry-run by default) |
-| `brain export` | `--format {jsonl,json}`, `--output PATH`, `--include-inactive` | Export non-private memories to portable JSONL or JSON |
+| `brain export` | `--format {jsonl,json,notebooklm}`, `--project`, `--output PATH`, `--include-inactive` | Export cloud-safe memories to JSONL, JSON, or a NotebookLM Markdown bundle |
 | `brain import` | `<PATH>`, `--format {auto,jsonl,server-memory,markdown}`, `--project` | Import from JSONL/JSON, `@modelcontextprotocol/server-memory`, or Markdown folder |
 | `brain ui` | `--host`, `--port`, `--no-browser` | Launch the local browser Second Brain Explorer UI (loopback only) |
 | `brain token` | — | Generate a secure random Bearer token for remote HTTP mode |
 
-> **Optional Local Semantic Search:** Install `pip install "second-brain-mcp-server[semantic]"` and set `BRAIN_EMBEDDING_PROVIDER=local` to enable zero-API-key ONNX embeddings (`BAAI/bge-small-en-v1.5`) fused with BM25 via Reciprocal Rank Fusion (RRF).
+### Optional Hybrid Semantic & AI Layer (Zero-Dependency Opt-In)
+
+The core engine works with **zero API keys**. When you want semantic 4-way RRF search, deep reranking, nightly Sleep-Time consolidation, or multimodal ingest, enable any provider in `.env` or your environment:
+
+- **Google Gemini (`GEMINI_API_KEY`):**
+  ```env
+  BRAIN_EMBEDDING_PROVIDER=gemini
+  BRAIN_EMBEDDING_MODEL=gemini-embedding-001   # or gemini-embedding-2 for multimodal
+  BRAIN_EMBEDDING_DIMS=768
+  BRAIN_LLM_PROVIDER=gemini
+  BRAIN_LLM_MODEL_FAST=gemini-2.5-flash
+  BRAIN_LLM_MODEL_SMART=gemini-2.5-pro
+  ```
+- **100% Local Ollama (zero cloud traffic):**
+  ```env
+  BRAIN_EMBEDDING_PROVIDER=ollama
+  BRAIN_EMBEDDING_MODEL=nomic-embed-text       # or bge-m3
+  BRAIN_LLM_PROVIDER=ollama
+  BRAIN_OLLAMA_URL=http://127.0.0.1:11434
+  ```
+- **Local ONNX (`fastembed`):** Install `pip install "second-brain-mcp-server[semantic]"` and set `BRAIN_EMBEDDING_PROVIDER=local`.
+
+> **Strict Cloud Privacy (`allow_cloud: false`):** Mark sensitive local notes (home-lab IPs, private trackers) with `allow_cloud: false` so local IDE agents can still read/search them via FTS5 while cloud embedding, LLM rerank, `brain sleep`, and `notebooklm` export strictly skip them.
 
 ---
 
@@ -244,6 +294,8 @@ To share one central brain across multiple machines:
    ```bash
    uv run brain connect --mode http --url "http://your-pi.tailnet.ts.net:8765/mcp" --token "YOUR_TOKEN"
    ```
+4. **Built-in Lightweight REST API & Explorer UI:** Alongside `/mcp`, HTTP mode exposes `/` (Explorer UI), `/health`, `/api/health`, `/api/recall`, `/api/remember`, `/api/capture` (for mobile/iOS Shortcuts or companion agents), `/api/memory/{id}`, and `/api/proposals`. Behind a trusted Tailscale reverse proxy on loopback, set `BRAIN_TRUST_TAILSCALE_HEADER=1` to accept `X-Tailscale-User` auth.
+5. **Nightly Sleep-Time Consolidation (Optional):** Schedule `brain sleep --mode batch --notify` (50% cheaper Gemini Batch API) with `BRAIN_PUSH_NOTIFY_URL` to receive push notifications when consolidation proposals are ready under `vault/.proposals/`.
 
 ---
 
@@ -252,7 +304,8 @@ To share one central brain across multiple machines:
 - **Parameterized SQL & FTS5 Sanitization:** All database queries use bound parameters and FTS5 operator stripping (`build_fts_query`).
 - **Safe YAML & Atomic Writes:** Frontmatter uses `yaml.safe_load`; writes use temp files + `os.replace`.
 - **Credential Rejection:** `remember`, `update_memory`, and `supersede_memory` automatically reject common secrets (API keys, GitHub/Slack/Bearer tokens, PEM private keys) before writing to disk.
-- **Private Memory Isolation:** Notes marked `visibility: private` are excluded from `recall`, `list_memories`, `get_project_context`, `read_memory`, `update_memory`, `supersede_memory`, and `forget_memory`.
+- **Private & Local-Only Memory Isolation:** Notes marked `visibility: private` are excluded from all shared tools, search, exports, and UI. Notes marked `allow_cloud: false` remain accessible to local agents via FTS5/Ollama while being strictly blocked from cloud embedding, LLM rerank, Sleep-Time consolidation, and NotebookLM export.
+- **Public Repo Hygiene:** `.gitignore` excludes `vault/**/*.md`, `vault/.archive/`, `vault/.proposals/`, `vault/.raw/`, and `.env` so personal memories and proposals never leak to a public Git repo.
 - **Input Bounds:** Enforced caps on title (500 chars), summary (1,000 chars), and note body (100 KB).
 - **Fail-Closed Remote HTTP & DNS Rebinding Protection:** Binding HTTP to a non-loopback host refuses to start without `BRAIN_AUTH_TOKEN` (validated via `hmac.compare_digest`); loopback HTTP enforces DNS rebinding protection.
 - **Network Deployment Guidance:** Built-in HTTP uses plain HTTP without built-in TLS or rate limiting. For local machines, use the default `stdio` transport (no network listener). For remote servers, always place the server behind **Tailscale / WireGuard** or an **HTTPS + rate-limiting reverse proxy** (Caddy, Nginx, Cloudflare Tunnel) — never expose raw `http://<ip>:8765` to the public internet.

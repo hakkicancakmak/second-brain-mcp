@@ -527,7 +527,7 @@ def test_brain_health_reports_metrics_and_excludes_private(tmp_path: Path):
     broken = {(b["source_id"], b["target_id"]) for b in health["broken_links"]}
     assert (broken_src.id, "does-not-exist") in broken
     assert (broken_src.id, archived_target.id) in broken
-    assert (sup_new.id, sup_old.id) in broken
+    assert (sup_new.id, sup_old.id) not in broken
     assert (broken_src.id, healthy.id) not in broken
     assert all(b["source_id"] != priv.id for b in health["broken_links"])
 

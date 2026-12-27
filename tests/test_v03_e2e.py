@@ -186,7 +186,7 @@ def test_full_stdio_mcp_protocol_e2e(tmp_path: Path):
             }
         )
         init_res = _recv(1)
-        assert init_res["result"]["serverInfo"]["version"] == "0.3.0"
+        assert init_res["result"]["serverInfo"]["version"] == "0.4.0"
         _send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
         # 1. Verify tools/list wire schema includes annotations & parameter descriptions

@@ -479,6 +479,29 @@ export class ForceGraphCanvas {
       ctx.closePath();
       ctx.fillStyle = isFocusEdge ? fgColor : restEdge;
       ctx.fill();
+
+      // Render typed relation label on focused edges (non-generic link)
+      const relLabel = e.relation_type && e.relation_type !== "link" ? e.relation_type : "";
+      if (relLabel && (isFocusEdge || this.zoom >= 1.15)) {
+        const midX = (a.x + b.x) / 2;
+        const midY = (a.y + b.y) / 2;
+        ctx.font = `500 ${9.5 / this.zoom}px system-ui, sans-serif`;
+        const tw = ctx.measureText(relLabel).width;
+        const padX = 4 / this.zoom;
+        const padY = 2 / this.zoom;
+        const lh = 11 / this.zoom;
+        ctx.fillStyle = popoverBg;
+        ctx.strokeStyle = borderColor;
+        ctx.lineWidth = 0.9 / this.zoom;
+        ctx.beginPath();
+        ctx.roundRect(midX - tw / 2 - padX, midY - lh / 2 - padY, tw + padX * 2, lh + padY * 2, 3 / this.zoom);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = isFocusEdge ? fgColor : mutedFg;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(relLabel, midX, midY);
+      }
       ctx.restore();
     }
 

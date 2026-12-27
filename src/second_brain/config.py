@@ -38,6 +38,16 @@ class Settings:
     auth_token: str = ""
     embedding_provider: str = "none"
     embedding_model: str = ""
+    embedding_dims: int = 768
+    llm_provider: str = "none"
+    llm_model_fast: str = "gemini-2.5-flash"
+    llm_model_smart: str = "gemini-2.5-pro"
+    gemini_api_key: str = ""
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    raw_dir: str = ""
+    push_notify_url: str = ""
+    push_notify_token: str = ""
+    trust_tailscale_header: bool = False
     min_score: float = 0.15
     backup_repo: str = ""
 
@@ -61,6 +71,7 @@ class Settings:
         vault_raw = get("BRAIN_VAULT_DIR", str(root / "vault"))
         db_raw = get("BRAIN_DB_PATH", str(root / "data" / "brain.db"))
         skills_raw = get("BRAIN_SKILLS_DIR", str(root / "skills"))
+        trust_ts_raw = get("BRAIN_TRUST_TAILSCALE_HEADER", "").strip().lower()
 
         return cls(
             vault_dir=Path(vault_raw).expanduser().resolve(),
@@ -71,6 +82,16 @@ class Settings:
             auth_token=get("BRAIN_AUTH_TOKEN", "").strip(),
             embedding_provider=get("BRAIN_EMBEDDING_PROVIDER", "none").strip().lower(),
             embedding_model=get("BRAIN_EMBEDDING_MODEL", "").strip(),
+            embedding_dims=int(get("BRAIN_EMBEDDING_DIMS", "768")),
+            llm_provider=get("BRAIN_LLM_PROVIDER", "none").strip().lower(),
+            llm_model_fast=get("BRAIN_LLM_MODEL_FAST", get("LLM_MODEL_FAST", "gemini-2.5-flash")).strip(),
+            llm_model_smart=get("BRAIN_LLM_MODEL_SMART", get("LLM_MODEL_SMART", "gemini-2.5-pro")).strip(),
+            gemini_api_key=get("GEMINI_API_KEY", "").strip(),
+            ollama_base_url=get("BRAIN_OLLAMA_URL", "http://127.0.0.1:11434").strip().rstrip("/"),
+            raw_dir=get("BRAIN_RAW_DIR", "").strip(),
+            push_notify_url=get("BRAIN_PUSH_NOTIFY_URL", "").strip(),
+            push_notify_token=get("BRAIN_PUSH_NOTIFY_TOKEN", "").strip(),
+            trust_tailscale_header=trust_ts_raw in ("1", "true", "yes"),
             min_score=float(get("BRAIN_MIN_SCORE", "0.15")),
             backup_repo=get("BRAIN_BACKUP_REPO", "").strip(),
         )

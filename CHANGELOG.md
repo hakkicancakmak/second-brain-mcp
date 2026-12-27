@@ -2,6 +2,30 @@
 
 All notable changes to **Second Brain MCP** will be documented in this file.
 
+## [0.4.0] - 2026-12-27
+
+### Added
+- **Phase 1 (Core & Hybrid Search):**
+  - Pluggable `GeminiEmbedder` (`gemini-embedding-001` & multimodal `gemini-embedding-2`, 768-dim Matryoshka, `:batchEmbedContents` batching, in-memory query LRU cache) and `OllamaEmbedder`, plus Contextual Embedding headers (`Project | Type`).
+  - 4-Way Hybrid RRF in `recall()` (Weighted BM25 + Semantic Cosine + 1-hop Graph Neighbors + Salience/Recency) with abstention guard on long single-token noise queries.
+  - Bi-temporal queries (`since`, `until`, `as_of`), TTL `expires_at`, SQLite access telemetry (`access_count`, `last_accessed_at`), and `allow_cloud` privacy isolation (`allow_cloud: false` notes remain readable by local agents while strictly blocked from cloud APIs).
+  - Multi-hop graph traversal (`traverse_graph`), atomic consolidation (`merge_memories`), 3-layer progressive disclosure (`timeline`, batch `read_memories`), and new MCP Resources (`brain://projects`, `brain://preferences`, `brain://project/{project}/context`, `brain://proposals`).
+  - IDE lifecycle hooks (`brain connect --hooks` + `brain hook session-start|pre-compact|stop`) and Windsurf/Zed connectors.
+  - Explorer UI v0.4: typed edge labels (`part_of`, `depends_on`, `fixes`, `contradicts`, `supersedes`), `source_refs` provenance, `local-only` & read-count badges, and standalone Archive/Restore buttons.
+- **Phase 2 (Always-On Home-Lab & Sleep-Time Compute):**
+  - Lightweight REST API (`/api/recall`, `/api/remember`, `/api/capture`, `/api/memory/{id}`, `/api/health`, `/api/proposals`) with Bearer + trusted `X-Tailscale-User` auth support.
+  - Branch-aware coding session handoff (`handoff_session`) with automatic TTL.
+  - Sleep-Time Compute consolidation engine (`brain sleep --mode flash|smart|batch`) with Gemini Batch API (50% discount) support, human-in-the-loop `vault/.proposals/` queue (`manage_proposals`, `brain proposals`), and optional Push webhook notifications (`BRAIN_PUSH_NOTIFY_URL`).
+- **Phase 3 (Karpathy LLM Wiki & Ecosystem):**
+  - Multimodal & URL source compiler (`brain ingest`, `ingest_source` MCP tool) supporting text, Markdown, URLs, PDFs, images, and audio with optional `vault/.raw/` or `BRAIN_RAW_DIR` archiving.
+  - Deep Recall (`recall(..., deep=True)`) with bilingual query expansion and privacy-preserving LLM reranking.
+  - Git history harvester (`brain harvest-git`) and Gemini Notebook (NotebookLM) Markdown bundle exporter (`brain export --format notebooklm`).
+
+### Fixed
+- `supersede_memory` now writes typed `supersedes` relations and closes `valid_until`; `brain_health()` no longer flags valid `supersedes` history chains as `broken_links`.
+- Case-insensitive project matching (`LOWER(project) = LOWER(?)`) across `get_project_context`, `recall`, `list_memories`, `find_duplicate`, and `get_graph`.
+- Automatic SQLite WAL checkpointing (`PRAGMA wal_checkpoint(TRUNCATE)`) on `brain reindex`, `close()`, and when WAL exceeds 1 MB.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

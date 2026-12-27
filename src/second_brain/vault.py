@@ -129,6 +129,19 @@ def _ensure_list(value: Any) -> list[str]:
     return []
 
 
+def _parse_bool(value: Any, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    s = str(value).strip().lower()
+    if s in ("false", "0", "no", "off"):
+        return False
+    if s in ("true", "1", "yes", "on"):
+        return True
+    return default
+
+
 def _parse_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
     """Split YAML frontmatter from markdown body."""
     if not raw.startswith("---"):
@@ -206,8 +219,11 @@ class MarkdownVault:
             record.created_at = now
         record.updated_at = now
 
+        extra_rels = list(record.relations)
+        if record.supersedes:
+            extra_rels.append({"target": record.supersedes, "type": "supersedes"})
         record.relations = normalize_relations(
-            [*record.relations, *extract_typed_wikilinks(record.body)],
+            [*extra_rels, *extract_typed_wikilinks(record.body)],
             self_id=record.id,
         )
         record.source_refs = normalize_source_refs(record.source_refs)
@@ -231,17 +247,27 @@ class MarkdownVault:
             "status": record.status,
             "supersedes": record.supersedes,
             "visibility": record.visibility,
-            "summary": record.summary,
-            "tags": record.tags,
-            "keywords": record.keywords,
-            "links": record.links,
         }
+        if not record.allow_cloud:
+            meta["allow_cloud"] = False
+        if record.valid_from:
+            meta["valid_from"] = record.valid_from
+        if record.valid_until:
+            meta["valid_until"] = record.valid_until
+        if record.expires_at:
+            meta["expires_at"] = record.expires_at
+
+        meta["summary"] = record.summary
+        meta["tags"] = record.tags
+        meta["keywords"] = record.keywords
+        meta["links"] = record.links
         if record.relations:
             meta["relations"] = record.relations
         if record.source_refs:
             meta["source_refs"] = record.source_refs
         meta["created_at"] = record.created_at
         meta["updated_at"] = record.updated_at
+
         rendered = _dump_markdown(meta, record.body)
         target = Path(record.file_path) if record.file_path else self.path_for(record.memory_type, record.id)
         _atomic_write(target, rendered)
@@ -263,6 +289,10 @@ class MarkdownVault:
         raw_vis = str(meta.get("visibility", "shared")).strip().lower()
         visibility: Visibility = raw_vis if raw_vis in ("shared", "private") else "shared"  # type: ignore[assignment]
 
+        allow_cloud = _parse_bool(meta.get("allow_cloud"), default=(visibility != "private"))
+        if visibility == "private":
+            allow_cloud = False
+
         mem_id = str(meta.get("id") or path.stem).strip()
         title = str(meta.get("title") or mem_id).strip()
         project_val = meta.get("project")
@@ -271,8 +301,11 @@ class MarkdownVault:
         supersedes_val = meta.get("supersedes")
         supersedes = str(supersedes_val).strip() if supersedes_val else None
 
+        raw_rels = list(meta.get("relations") or [])
+        if supersedes:
+            raw_rels.append({"target": supersedes, "type": "supersedes"})
         relations = normalize_relations(
-            [*(meta.get("relations") or []), *extract_typed_wikilinks(body)],
+            [*raw_rels, *extract_typed_wikilinks(body)],
             self_id=mem_id,
         )
         source_refs = normalize_source_refs(meta.get("source_refs"))
@@ -292,6 +325,10 @@ class MarkdownVault:
             status=status,
             supersedes=supersedes,
             visibility=visibility,
+            allow_cloud=allow_cloud,
+            valid_from=str(meta.get("valid_from") or "").strip(),
+            valid_until=str(meta.get("valid_until") or "").strip(),
+            expires_at=str(meta.get("expires_at") or "").strip(),
             tags=_ensure_list(meta.get("tags")),
             keywords=_ensure_list(meta.get("keywords")),
             links=links,

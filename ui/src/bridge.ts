@@ -21,6 +21,7 @@ export interface GraphEdge {
   source: string;
   target: string;
   kind: "link" | "supersedes";
+  relation_type?: string;
 }
 
 export interface GraphPayload {
@@ -40,6 +41,7 @@ export interface RelatedRef {
   title: string;
   memory_type: string;
   status: string;
+  relation_type?: string;
 }
 
 export interface MemoryDetail {
@@ -48,10 +50,17 @@ export interface MemoryDetail {
   memory_type: string;
   project: string | null;
   status: string;
+  allow_cloud?: boolean;
+  valid_from?: string;
+  valid_until?: string;
+  expires_at?: string;
+  access_count?: number;
   summary: string;
   tags: string[];
   keywords: string[];
   links: string[];
+  relations?: Array<{ target: string; type: string }>;
+  source_refs?: string[];
   supersedes: string | null;
   created_at: string;
   updated_at: string;
@@ -78,6 +87,8 @@ export interface ExplorerBridge {
   }): Promise<GraphPayload>;
   fetchMemory(memoryId: string): Promise<MemoryDetail>;
   attachToContext(detail: MemoryDetail): Promise<boolean>;
+  archiveMemory?(memoryId: string): Promise<boolean>;
+  restoreMemory?(memoryId: string): Promise<boolean>;
 }
 
 function parseToolJson<T>(result: {
@@ -120,6 +131,14 @@ export async function createBridge(
       },
       async attachToContext() {
         return false;
+      },
+      async archiveMemory(memoryId: string) {
+        const res = await fetch(`/api/memory/${encodeURIComponent(memoryId)}/archive`, { method: "POST" });
+        return res.ok;
+      },
+      async restoreMemory(memoryId: string) {
+        const res = await fetch(`/api/memory/${encodeURIComponent(memoryId)}/restore`, { method: "POST" });
+        return res.ok;
       },
     };
   }

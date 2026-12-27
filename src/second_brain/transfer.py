@@ -18,20 +18,32 @@ def export_memories(
     *,
     fmt: str = "jsonl",
     include_inactive: bool = False,
+    project: str | None = None,
+    include_local_only: bool = False,
 ) -> dict[str, Any]:
-    """Export all non-private memories (never exposing file_path) to JSONL or JSON."""
+    """Export non-private memories to JSONL, JSON, or a NotebookLM-ready Markdown bundle."""
     index.maybe_sync_vault()
-    where = "visibility != 'private'" if include_inactive else "visibility != 'private' AND status = 'active'"
+    clauses = ["visibility != 'private'"]
+    params: list[object] = []
+    if not include_inactive:
+        clauses.append("status = 'active'")
+    if project:
+        clauses.append("(LOWER(project) = LOWER(?) OR (project IS NULL AND memory_type = 'preference'))")
+        params.append(project.strip())
+    if fmt == "notebooklm" and not include_local_only:
+        clauses.append("allow_cloud = 1")
+
     with index._lock:
         rows = index._conn.execute(
             f"""
             SELECT id, title, memory_type, project, status, supersedes, summary,
                    tags_json, keywords_json, links_json, relations_json, source_refs_json,
-                   body, created_at, updated_at
+                   body, created_at, updated_at, allow_cloud
             FROM memories
-            WHERE {where}
-            ORDER BY updated_at DESC
-            """
+            WHERE {' AND '.join(clauses)}
+            ORDER BY memory_type ASC, updated_at DESC
+            """,
+            params,
         ).fetchall()
 
     items = [
@@ -55,7 +67,47 @@ def export_memories(
         for r in rows
     ]
 
-    if fmt == "json":
+    if fmt == "notebooklm":
+        exported_ids = {it["id"] for it in items}
+        scope_title = f"Project: {project}" if project else "All Cloud-Safe Memories"
+        sections: list[str] = [
+            f"# Second Brain Knowledge Bundle — {scope_title}",
+            "",
+            f"- **Included memories:** {len(items)} (strictly excludes `private` and `allow_cloud: false` notes)",
+            "- **Optimized for:** Gemini Notebook (NotebookLM) Audio Overview & Deep Synthesis",
+            "",
+            "## Table of Contents",
+        ]
+        for idx_i, it in enumerate(items, start=1):
+            sections.append(f"{idx_i}. **[{it['memory_type']}]** {it['title']} (`{it['id']}`)")
+        sections.append("")
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for it in items:
+            grouped.setdefault(it["memory_type"], []).append(it)
+        for mtype in ("project", "decision", "pattern", "bugfix", "preference", "note"):
+            group_items = grouped.get(mtype) or []
+            if not group_items:
+                continue
+            sections.append(f"## {mtype.title()}s ({len(group_items)})")
+            sections.append("")
+            for it in group_items:
+                sections.append(f"### {it['title']}")
+                meta_bits = [f"ID: `{it['id']}`", f"Project: `{it['project'] or 'global'}`", f"Updated: `{it['updated_at'][:10]}`"]
+                if it["tags"]:
+                    meta_bits.append("Tags: " + ", ".join(it["tags"]))
+                sections.append("_" + " | ".join(meta_bits) + "_")
+                if it["summary"]:
+                    sections.append(f"> {it['summary']}")
+                sections.append("")
+                sections.append(it["content"])
+                if it["relations"]:
+                    safe_rels = [r for r in it["relations"] if r.get("target") in exported_ids]
+                    if safe_rels:
+                        rel_str = ", ".join(f"`{r['type']}` -> `{r['target']}`" for r in safe_rels)
+                        sections.append(f"\n**Relations:** {rel_str}")
+                sections.append("\n---\n")
+        rendered = "\n".join(sections).strip() + "\n"
+    elif fmt == "json":
         rendered = json.dumps(items, indent=2, ensure_ascii=False) + "\n"
     else:
         rendered = "\n".join(json.dumps(item, ensure_ascii=False) for item in items) + ("\n" if items else "")
